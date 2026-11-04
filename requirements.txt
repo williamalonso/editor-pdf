@@ -1,0 +1,5 @@
+# A PyMuPDF é instalada à parte, com --no-deps, porque a versão 2.0 traz pacotes
+# de IA pesados que este programa não usa. O gerar_exe.bat já faz isso:
+#   pip install --no-deps pymupdf==2.0
+pillow==13.0.0
+pyinstaller==6.22.3

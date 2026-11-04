@@ -1,0 +1,14 @@
+# Ambiente e arquivos gerados
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+*.spec
+
+# Dados pessoais: nunca enviar documentos reais nem assinaturas
+*.pdf
+assinatura*
+*assinatura*.png
+*assinatura*.jpg
+*assinatura*.jpeg
