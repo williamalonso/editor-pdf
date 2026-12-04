@@ -70,6 +70,26 @@ O script cria `.venv`, instala as dependências e gera `dist\EditorPDF.exe`. A P
 .venv\Scripts\python.exe editor_pdf.py
 ```
 
+### Executar no Linux
+
+Após clonar o repositório, entre na pasta do projeto e configure o ambiente:
+
+1. Garanta que o Python 3.12+ e o Tkinter estejam instalados (no Ubuntu/Debian: `sudo apt install python3-venv python3-tk`).
+2. Crie e ative o ambiente virtual:
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+3. Instale as dependências (a PyMuPDF vai com `--no-deps` para evitar pacotes de IA desnecessários):
+   ```bash
+   pip install -r requirements.txt
+   pip install --no-deps pymupdf==2.0
+   ```
+4. Execute o programa:
+   ```bash
+   python editor_pdf.py
+   ```
+
 ### Executar os testes
 
 ```bat
