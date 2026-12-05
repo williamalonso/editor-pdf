@@ -1,9 +1,12 @@
 """Testes das operações em PDF. Executar na pasta do projeto: python -m unittest discover tests"""
 import io
 import os
+import pathlib
+import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -222,6 +225,250 @@ class FontNames(unittest.TestCase):
         for name, family in cases.items():
             with self.subTest(name=name):
                 self.assertEqual(pdf_core._family(name), family)
+
+    def test_family_beats_incorrect_serif_flag(self):
+        for name, expected in (("AAAAAA+DejaVuSans", "arial"),
+                               ("DejaVuSerif", "timesnewroman"),
+                               ("NimbusSans-Regular", "arial"),
+                               ("DejaVuSansMono", "couriernew")):
+            run = pdf_core.TextRun("A", (0, 0, 20, 20), (0, 15), name, 12, 0, 4)
+            self.assertEqual(pdf_core._fallback_family(run), expected)
+
+
+class TextIntegrity(Base):
+    """Fixtures livres do próprio MuPDF; sem fontes do Windows ou PDFs externos."""
+
+    def fixture(self, simple=False, subset=True):
+        self.pdf.close()
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            # Droid Sans Fallback é TrueType distribuída com MuPDF.
+            page.insert_font(fontname="Fixture", fontbuffer=pymupdf.Font("cjk").buffer,
+                             set_simple=simple)
+            page.insert_text((72, 100), "Nome: Maria Silva", fontname="Fixture", fontsize=12)
+            page.insert_text((72, 125), "CPF: 123.456.789-00", fontname="Fixture", fontsize=12)
+            page.insert_text((72, 150), "Vizinho intacto", fontsize=12)
+            page.draw_line((60, 160), (350, 160))
+            page.insert_image((300, 250, 400, 300), stream=split_png())
+            doc.new_page().insert_text((72, 100), "Outra pagina")
+            if subset:
+                doc.subset_fonts()
+            doc.save(self.path)
+        self.pdf = pdf_core.PdfDocument(self.path)
+
+    def find(self, needle):
+        return next(r for r in pdf_core.text_runs(self.pdf.page(0)) if needle in r.text)
+
+    def assert_rendered(self, text, font=None):
+        """Compara pixels com escrita independente via TextWriter + Font."""
+        run = self.find(text)
+        page = self.pdf.page(0)
+        if font is None:
+            font, _, _ = pdf_core._resolve_font(self.pdf.doc, page, run, text)
+        with pymupdf.open() as reference:
+            ref = reference.new_page(width=page.rect.width, height=page.rect.height)
+            writer = pymupdf.TextWriter(ref.rect)
+            x = run.origin[0]
+            for piece in re.findall(r"\s+|\S+", text):
+                if not piece.isspace():
+                    writer.append((x, run.origin[1]), piece, font=font, fontsize=run.size)
+                x += font.text_length(piece, fontsize=run.size)
+            writer.write_text(ref, color=pymupdf.sRGB_to_pdf(run.color))
+            clip = (run.origin[0] - 2, run.origin[1] - run.size * 1.5,
+                    x + 2, run.origin[1] + run.size * .5)
+            actual = page.get_pixmap(clip=clip, colorspace=pymupdf.csGRAY)
+            expected = ref.get_pixmap(clip=clip, colorspace=pymupdf.csGRAY)
+            # PDF grava coordenadas arredondadas: tolera antialiasing subpixel.
+            delta = sum(abs(a - b) for a, b in zip(actual.samples, expected.samples))
+            self.assertLess(delta / len(actual.samples), 2.0)
+            self.assertLess(min(actual.samples), 100)
+        for span in page.get_texttrace():
+            self.assertTrue(all(ch[1] != 0 for ch in span['chars']))
+
+    def test_portable_subset_two_save_reopen_cycles(self):
+        with mock.patch.object(pdf_core, "_system_font", return_value=None):
+            for simple in (False, True):
+                with self.subTest(simple=simple):
+                    self.fixture(simple=simple)
+                    original = pathlib.Path(self.path).read_bytes()
+                    neighbor = self.pdf.page(0).get_pixmap(clip=(60, 135, 450, 320)).samples
+                    other = self.pdf.page(1).get_pixmap().samples
+                    for cycle in range(3):
+                        for needle, text in (("Nome:", f"Nome: João Gonçalves {cycle}"),
+                                             ("CPF:", f"CPF: 987.654.321-0{cycle}")):
+                            run = self.find(needle)
+                            font, _, _ = pdf_core._resolve_font(self.pdf.doc, self.pdf.page(0), run, text)
+                            self.pdf.replace_text(0, run, text)
+                            self.assert_rendered(text, font)
+                            self.assertAlmostEqual(self.find(text).origin[1], run.origin[1], delta=.01)
+                        # Reedição sem salvar, além dos ciclos de serialização.
+                        run = self.find("Nome:")
+                        font, _, _ = pdf_core._resolve_font(self.pdf.doc, self.pdf.page(0), run,
+                                                           run.text.replace("João", "José"))
+                        self.pdf.replace_text(0, run, run.text.replace("João", "José"))
+                        self.assert_rendered(run.text.replace("João", "José"), font)
+                        self.assertEqual(neighbor, self.pdf.page(0).get_pixmap(clip=(60, 135, 450, 320)).samples)
+                        self.assertEqual(other, self.pdf.page(1).get_pixmap().samples)
+                        out = self.out(f"cycle{simple}_{cycle}.pdf")
+                        live = self.pdf.page(0).get_pixmap().samples
+                        self.pdf.save_as(out)
+                        self.assertEqual(live, self.pdf.page(0).get_pixmap().samples)
+                        self.pdf.close()
+                        self.pdf = pdf_core.PdfDocument(out)
+                        self.assertEqual(live, self.pdf.page(0).get_pixmap().samples)
+                        self.assertIn(f"Nome: José Gonçalves {cycle}", self.pdf.page(0).get_text())
+                        self.assertIn(f"CPF: 987.654.321-0{cycle}", self.pdf.page(0).get_text())
+                    self.assertEqual(original, pathlib.Path(self.path).read_bytes())
+
+    def test_partial_variants_and_color(self):
+        with mock.patch.object(pdf_core, "_system_font", return_value=None):
+            for text in ("Valor total: 1.501 reais", "Valor total: 1.501 mês",
+                         "Data: 25 / 06 / 1994", "Observação: ação e café", "Substituição inteira"):
+                run = self.find("Valor") if not self.pdf.modified else self.find(previous)
+                self.pdf.replace_text(0, run, text)
+                self.assert_rendered(text)
+                previous = text
+            run = self.find(previous)
+            self.pdf.replace_text(0, run, run.text, 0xc8102e)
+            self.assertEqual(self.find(previous).color, 0xc8102e)
+            self.pdf.undo()
+            self.assertEqual(self.find(previous).color, 0)
+            self.pdf.replace_text(0, self.find(previous), "")
+            self.assertNotIn(previous, self.pdf.page(0).get_text())
+
+    def test_fallback_preserves_serif_bold_italic(self):
+        with mock.patch.object(pdf_core, "_system_font", return_value=None), \
+                mock.patch.object(pdf_core, "_embedded_font", return_value=None):
+            for name, flags, expected in (("MissingSans", 16 | 2 | 4, "hebi"),
+                                          ("MissingSerif", 16 | 2, "tibi"),
+                                          ("MissingMono", 16 | 2, "cobi")):
+                run = pdf_core.TextRun("A", (0, 0, 20, 20), (0, 15), name, 12, 0, flags)
+                font, source, similar = pdf_core._resolve_font(self.pdf.doc, self.pdf.page(0), run, "Ação 123")
+                self.assertTrue(similar)
+                self.assertEqual(source['fontname'], expected)
+                self.assertTrue(pdf_core._validated_font(font, source, "Ação 123"))
+
+    def test_unavailable_glyph_rejected_before_redaction(self):
+        run = self.find("Valor")
+        with mock.patch.object(pdf_core, "_system_font", return_value=None), \
+                mock.patch.object(pdf_core, "_embedded_font", return_value=None), \
+                mock.patch.object(pymupdf.Page, "apply_redactions") as redact:
+            with self.assertRaises(ValueError):
+                self.pdf.replace_text(0, run, "Sem glifo: \U0001f984")
+            redact.assert_not_called()
+        self.assertFalse(self.pdf.modified)
+        self.assertFalse(self.pdf.can_undo)
+
+    def test_rollback_at_each_stage_with_full_history(self):
+        for _ in range(pdf_core.MAX_UNDO):
+            self.pdf.rotate_pages([1])
+        for method in ("apply_redactions", "insert_font", "insert_text", "get_pixmap"):
+            with self.subTest(method=method):
+                before = self.pdf.doc.tobytes(no_new_id=True)
+                pixels = self.pdf.page(0).get_pixmap().samples
+                history = list(self.pdf._undo)
+                modified = self.pdf.modified
+                run = self.find("Valor")
+                original = getattr(pymupdf.Page, method)
+                def fail(page, *args, **kwargs):
+                    result = original(page, *args, **kwargs)
+                    # Não interrompe a validação isolada de fontes.
+                    if page.parent.page_count == 3:
+                        raise RuntimeError("falha injetada após mutação")
+                    return result
+                with mock.patch.object(pymupdf.Page, method, fail):
+                    with self.assertRaises(RuntimeError):
+                        self.pdf.replace_text(0, run, "Corrigido")
+                self.assertEqual(before, self.pdf.doc.tobytes(no_new_id=True))
+                self.assertEqual(pixels, self.pdf.page(0).get_pixmap().samples)
+                self.assertEqual(history, self.pdf._undo)
+                self.assertTrue(all(os.path.exists(path) for path, _ in history))
+                self.assertEqual(modified, self.pdf.modified)
+        self.pdf.undo()
+        self.assertEqual(len(self.pdf._undo), pdf_core.MAX_UNDO - 1)
+
+    def test_save_failure_does_not_change_live_document_or_target(self):
+        self.pdf.replace_text(0, self.find("Valor"), "Valor: 123")
+        before = self.pdf.doc.tobytes(no_new_id=True)
+        out = self.out()
+        with open(out, "wb") as stream:
+            stream.write(b"preservar destino")
+        with mock.patch.object(pymupdf.Document, "subset_fonts", side_effect=RuntimeError("falha")):
+            with self.assertRaises(RuntimeError):
+                self.pdf.save_as(out)
+        self.assertEqual(before, self.pdf.doc.tobytes(no_new_id=True))
+        self.assertEqual(pathlib.Path(out).read_bytes(), b"preservar destino")
+        self.assertTrue(self.pdf.modified)
+
+    def test_two_saves_and_editing_previously_untouched_run(self):
+        self.fixture()
+        with mock.patch.object(pdf_core, "_system_font", return_value=None):
+            self.pdf.replace_text(0, self.find("Nome:"), "Nome: João Silva")
+            self.pdf.save_as(self.out("primeiro.pdf"))
+            self.pdf.save_as(self.out("segundo.pdf"))
+            self.pdf.replace_text(0, self.find("CPF:"), "CPF: 123.456.789-01")
+            self.assert_rendered("CPF: 123.456.789-01")
+            self.pdf.undo()
+            self.assertIn("CPF: 123.456.789-00", self.pdf.page(0).get_text())
+            self.assertFalse(self.pdf.modified)
+
+    def test_subset_reedit_does_not_double_space_width(self):
+        with mock.patch.object(pdf_core, "_system_font", return_value=None):
+            text = "CPF fictício: 123.456.789-01"
+            self.pdf.replace_text(0, self.find("Valor"), text)
+            before = self.pdf.page(0).get_pixmap().samples
+            self.pdf.save_as(self.out())
+            self.pdf.close()
+            self.pdf = pdf_core.PdfDocument(self.out())
+            run = self.find("CPF")
+            self.pdf.replace_text(0, run, text)
+            self.assertEqual(before, self.pdf.page(0).get_pixmap().samples)
+
+    def test_complete_embedded_font_can_be_used(self):
+        self.fixture(subset=False)
+        run = self.find("Nome")
+        with mock.patch.object(pdf_core, "_system_font", return_value=None):
+            font, source, similar = pdf_core._resolve_font(self.pdf.doc, self.pdf.page(0), run, "Nome: Maria Silva")
+        self.assertIn("fontbuffer", source)
+        self.assertFalse(similar)
+        self.assertTrue(pdf_core._validated_font(font, source, run.text))
+
+    def test_encryption_survives_edit_save_and_undo(self):
+        self.pdf.close()
+        protected = self.out("protegido.pdf")
+        with pymupdf.open(self.path) as doc:
+            doc.save(protected, encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                     owner_pw="owner", user_pw="reader", permissions=pymupdf.PDF_PERM_PRINT)
+        self.pdf = pdf_core.PdfDocument(protected, "reader")
+        permissions = self.pdf.doc.permissions
+        self.pdf.replace_text(0, self.find("Valor"), "Valor: ação 123")
+        self.pdf.save_as(self.out())
+        with pymupdf.open(self.out()) as doc:
+            self.assertTrue(doc.needs_pass)
+            self.assertFalse(doc.authenticate("wrong"))
+            self.assertTrue(doc.authenticate("reader"))
+            self.assertEqual(permissions, doc.permissions)
+            self.assertIn("Valor: ação 123", doc[0].get_text())
+        self.pdf.undo()
+        self.assertIn("1.500", self.pdf.page(0).get_text())
+        self.assertEqual(permissions, self.pdf.doc.permissions)
+
+    def test_bad_mapping_after_insertion_rolls_back(self):
+        original = self.pdf.doc
+        real = pymupdf.Page.get_texttrace
+        def broken_trace(page):
+            traces = real(page)
+            if page.parent.page_count == 3 and any(t['font'] not in ('Helvetica', 'Helvetica-Bold') for t in traces):
+                for tr in traces:
+                    tr['chars'] = tuple((ch[0], 0, *ch[2:]) for ch in tr['chars'])
+            return traces
+        with mock.patch.object(pymupdf.Page, "get_texttrace", broken_trace):
+            with self.assertRaises(ValueError):
+                self.pdf.replace_text(0, self.find("Valor"), "Valor: João")
+        self.assertIs(original, self.pdf.doc)
+        self.assertIn("1.500", self.pdf.page(0).get_text())
+        self.assertFalse(self.pdf.modified)
+        self.assertFalse(self.pdf.can_undo)
 
 
 class Signature(Base):

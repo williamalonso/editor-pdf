@@ -1,10 +1,24 @@
-# Ambiente e arquivos gerados
+# Ambiente virtual
 .venv/
+
+# Cache do Python
+__pycache__/
+*.py[cod]
+
+# PyInstaller
 build/
 dist/
-__pycache__/
-*.pyc
 *.spec
+
+# Arquivos temporários
+tmp/
+temp/
+*.tmp
+*.log
+
+# Artefatos de desenvolvimento
+*.diff
+*.patch
 
 # Dados pessoais: nunca enviar documentos reais nem assinaturas
 *.pdf
@@ -12,3 +26,8 @@ assinatura*
 *assinatura*.png
 *assinatura*.jpg
 *assinatura*.jpeg
+
+# Arquivos do sistema operacional
+Thumbs.db
+Desktop.ini
+.DS_Store

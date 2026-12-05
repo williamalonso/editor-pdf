@@ -36,7 +36,9 @@ Baixe o `EditorPDF.exe` na página de [Releases](https://github.com/williamalons
 
 ## Limitações
 
-- O texto corrigido não se reorganiza como no Word, então a correção funciona melhor em palavras e linhas curtas. A edição é feita em uma linha por vez.
+- **Parágrafos:** ao reconhecer prosa de pelo menos três linhas, com estilo uniforme e alinhamento confiável, o diálogo permite editar o parágrafo completo ou somente o trecho clicado. As palavras podem mudar de linha; margens, recuo, tamanho da fonte e espaçamento vertical são mantidos. No justificado, os espaços entre palavras são distribuídos nas linhas não finais, sem esticar letras. Enter cria uma quebra obrigatória e Ctrl+Enter aplica a correção.
+- A detecção é conservadora: estilos mistos, títulos, assinaturas, margens da página, colunas paralelas, tabelas, gráficos sobrepostos, hifenização no fim da linha ou limites de parágrafo/alinhamento incertos mantêm a edição localizada, com aviso. PDFs não registram necessariamente a intenção do autor; não há garantia universal de agrupamento ou fidelidade tipográfica. Parágrafos que passam a ter menos de três linhas também podem exigir edição localizada na próxima correção.
+- A recomposição usa apenas o espaço livre antes do próximo elemento. Se o texto ou uma palavra não couber, a alteração é recusada, preservando documento e desfazer; outros elementos não são movidos e a fonte não é reduzida. Para redistribuir todas as linhas de um parágrafo antes editado parcialmente, prefira reabrir o original: estilos já misturados por edições anteriores podem impedir o agrupamento seguro.
 - Se a fonte original não estiver disponível, é usada a mais parecida, e o programa avisa.
 - PDFs digitalizados são imagens, então seu texto não pode ser corrigido.
 - **Remover assinatura** aceita qualquer imagem que ocupe menos de 60% da página, como um logotipo, e pede confirmação. Imagens maiores são tratadas como digitalização e não podem ser removidas. Uma assinatura que já faz parte de uma digitalização também não sai, porque é parte da mesma imagem.
@@ -48,7 +50,7 @@ Baixe o `EditorPDF.exe` na página de [Releases](https://github.com/williamalons
 |---|---|
 | `editor_pdf.py` | Interface (Tkinter) e ponto de entrada do programa |
 | `pdf_core.py` | Operações sobre o PDF: páginas, correção de texto, assinaturas e desfazer |
-| `tests/` | Testes do núcleo (`test_core.py`) e da interface (`test_ui.py`) |
+| `tests/` | Testes do núcleo (`test_core.py`), recomposição (`test_paragraphs.py`) e interface (`test_ui.py`) |
 | `gerar_exe.bat` | Cria o ambiente virtual, instala as dependências e gera o `.exe` |
 | `requirements.txt` | Versões fixas das bibliotecas |
 

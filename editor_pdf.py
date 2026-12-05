@@ -35,20 +35,41 @@ def photo_from_pixmap(pix):
 class TextDialog(tk.Toplevel):
     """Janela para digitar a correção de um trecho."""
 
-    def __init__(self, parent, text, color=0):
+    def __init__(self, parent, text, color=0, paragraph=None, notice=""):
         super().__init__(parent)
         self.title("Corrigir texto")
         self.transient(parent)
-        self.resizable(True, False)
+        self.resizable(True, bool(paragraph))
         self.result = None
         self.color = color
+        self.paragraph_mode = paragraph is not None
+        self.scope = tk.StringVar(value="paragraph" if paragraph else "line")
+        self._texts = {"line": text, "paragraph": paragraph.text if paragraph else text}
+        self._active_scope = self.scope.get()
         frame = ttk.Frame(self, padding=14)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Digite o texto correto. Deixe vazio para apagar o trecho.").pack(anchor="w")
+        if notice:
+            ttk.Label(frame, text=notice, wraplength=620).pack(anchor="w", pady=(6, 0))
+        if paragraph:
+            scope = ttk.Frame(frame)
+            scope.pack(anchor="w", pady=(8, 0))
+            ttk.Radiobutton(scope, text="Parágrafo completo", variable=self.scope, value="paragraph",
+                            command=self.switch_scope).pack(side="left")
+            ttk.Radiobutton(scope, text="Somente trecho clicado", variable=self.scope, value="line",
+                            command=self.switch_scope).pack(side="left", padx=12)
+            labels = {"left": "esquerda", "right": "direita", "center": "centro", "justify": "justificado"}
+            ttk.Label(frame, text=f"Alinhamento detectado: {labels[paragraph.alignment]}. "
+                                 "No parágrafo, Enter cria uma quebra obrigatória; Ctrl+Enter aplica.",
+                      wraplength=680).pack(anchor="w", pady=(6, 0))
         self.value = tk.StringVar(value=text)
-        entry = ttk.Entry(frame, textvariable=self.value, width=max(50, min(len(text) + 8, 110)),
-                          font=("Segoe UI", 11))
-        entry.pack(fill="x", pady=10)
+        if paragraph:
+            entry = tk.Text(frame, width=90, height=10, wrap="word", font=("Segoe UI", 11), undo=True)
+            entry.insert("1.0", paragraph.text)
+        else:
+            entry = ttk.Entry(frame, textvariable=self.value, width=max(50, min(len(text) + 8, 110)),
+                              font=("Segoe UI", 11))
+        entry.pack(fill="both" if paragraph else "x", expand=bool(paragraph), pady=10)
         self.entry = entry
         colors = ttk.Frame(frame)
         colors.pack(anchor="w", pady=(0, 10))
@@ -65,11 +86,19 @@ class TextDialog(tk.Toplevel):
         buttons.pack(anchor="e")
         ttk.Button(buttons, text="Substituir", command=self.accept).pack(side="left", padx=4)
         ttk.Button(buttons, text="Cancelar", command=self.destroy).pack(side="left")
-        self.bind("<Return>", lambda _: self.accept())
+        self.bind("<Control-Return>" if paragraph else "<Return>", lambda _: self.accept())
         self.bind("<Escape>", lambda _: self.destroy())
         entry.focus_set()
-        entry.selection_range(0, "end")
+        if not paragraph:
+            entry.selection_range(0, "end")
         self.grab_set()
+
+    def switch_scope(self):
+        self._texts[self._active_scope] = self.entry.get("1.0", "end-1c")
+        self._active_scope = self.scope.get()
+        self.paragraph_mode = self._active_scope == "paragraph"
+        self.entry.delete("1.0", "end")
+        self.entry.insert("1.0", self._texts[self._active_scope])
 
     def set_color(self, color):
         self.color = color
@@ -82,7 +111,12 @@ class TextDialog(tk.Toplevel):
             self.set_color(int(chosen[1:], 16))
 
     def accept(self):
-        self.result = self.value.get()
+        value = self.entry.get("1.0", "end-1c") if isinstance(self.entry, tk.Text) else self.value.get()
+        if not self.paragraph_mode and "\n" in value:
+            messagebox.showerror(APP_TITLE, "A edição localizada aceita uma única linha. "
+                                 "Escolha Parágrafo completo para usar quebras de linha.", parent=self)
+            return
+        self.result = value
         self.destroy()
 
 
@@ -735,11 +769,24 @@ class App:
                 messagebox.showinfo(APP_TITLE, "Esta página não tem texto editável. "
                                                "Ela provavelmente é uma imagem ou foi digitalizada.")
             return
-        dialog = TextDialog(self.root, run.text, run.color)
+        paragraph, notice = pdf_core.paragraph_at(page, run)
+        options = {"paragraph": paragraph} if paragraph else {"notice": notice} if notice else {}
+        dialog = TextDialog(self.root, run.text, run.color, **options)
         self.root.wait_window(dialog)
-        if dialog.result is None or (dialog.result.strip() == run.text.strip() and dialog.color == run.color):
+        use_paragraph = paragraph is not None and getattr(dialog, "paragraph_mode", False)
+        original = paragraph.text if use_paragraph else run.text
+        if dialog.result is None or (dialog.result.strip() == original.strip() and dialog.color == run.color):
             return
-        result = self.pdf.replace_text(self.current, run, dialog.result, dialog.color)
+        try:
+            if use_paragraph:
+                result = self.pdf.replace_paragraph(self.current, paragraph, dialog.result, dialog.color)
+            else:
+                result = self.pdf.replace_text(self.current, run, dialog.result, dialog.color)
+        except Exception as exc:
+            self.refresh_all()
+            self.update_status("Correção cancelada; o documento foi preservado.")
+            messagebox.showerror(APP_TITLE, f"Não foi possível corrigir o texto.\n\n{exc}")
+            return
         self.refresh_all()
         notes = []
         if result.similar_font:

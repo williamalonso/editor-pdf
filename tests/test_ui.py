@@ -30,6 +30,8 @@ class Interface(unittest.TestCase):
 
     def tearDown(self):
         self.app.close_document()
+        if self.app.resize_job:
+            self.root.after_cancel(self.app.resize_job)
         self.root.destroy()
         self.tmp.cleanup()
 
@@ -113,6 +115,27 @@ class Interface(unittest.TestCase):
         new = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Valor" in r.text)
         self.assertEqual(new.color, 0xc8102e)
 
+    def test_failed_text_edit_reports_error_without_success(self):
+        run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Valor" in r.text)
+        answer = mock.Mock(result="Valor: corrigido", color=run.color)
+        before = self.app.pdf.page(0).get_pixmap().samples
+        original = pdf_core.replace_run
+        def fail(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("falha após inserção")
+        with mock.patch.object(editor_pdf, "TextDialog", return_value=answer), \
+                mock.patch.object(self.root, "wait_window"), \
+                mock.patch.object(pdf_core, "replace_run", side_effect=fail), \
+                mock.patch.object(editor_pdf.messagebox, "showerror") as error, \
+                mock.patch.object(self.app, "update_status") as status:
+            self.app.edit_text_at((run.bbox[0] + run.bbox[2]) / 2,
+                                  (run.bbox[1] + run.bbox[3]) / 2)
+        error.assert_called_once()
+        self.assertNotIn("Texto corrigido", str(status.call_args_list))
+        self.assertFalse(self.app.pdf.modified)
+        self.assertFalse(self.app.pdf.can_undo)
+        self.assertEqual(before, self.app.pdf.page(0).get_pixmap().samples)
+
     def test_text_dialog_color_buttons(self):
         dialog = editor_pdf.TextDialog(self.root, "Texto", 0xff0000)
         self.pump()
@@ -123,6 +146,77 @@ class Interface(unittest.TestCase):
         dialog.accept()
         self.assertEqual(dialog.color, 0x010203)
         self.assertEqual(dialog.result, "Texto")
+
+    def test_paragraph_dialog_is_multiline_and_retains_scope_edits(self):
+        from test_paragraphs import make_paragraph_pdf
+        path = os.path.join(self.tmp.name, "paragrafo.pdf")
+        make_paragraph_pdf(path)
+        self.app.open_path(path)
+        run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Recebi" in r.text)
+        paragraph, _ = pdf_core.paragraph_at(self.app.pdf.page(0), run)
+        dialog = editor_pdf.TextDialog(self.root, run.text, run.color, paragraph=paragraph)
+        self.pump()
+        self.assertIsInstance(dialog.entry, tk.Text)
+        self.assertEqual(dialog.entry.get("1.0", "end-1c"), paragraph.text)
+        dialog.entry.insert("end", " Mais texto.")
+        dialog.scope.set("line")
+        dialog.switch_scope()
+        self.assertEqual(dialog.entry.get("1.0", "end-1c"), run.text)
+        self.assertFalse(dialog.paragraph_mode)
+        dialog.entry.insert("end", "\nOutra linha")
+        with mock.patch.object(editor_pdf.messagebox, "showerror") as error:
+            dialog.accept()
+        error.assert_called_once()
+        self.assertIsNone(dialog.result)
+        dialog.scope.set("paragraph")
+        dialog.switch_scope()
+        self.assertTrue(dialog.entry.get("1.0", "end-1c").endswith(" Mais texto."))
+        dialog.accept()
+        self.assertTrue(dialog.paragraph_mode)
+
+    def test_click_paragraph_edits_amount_and_words_in_one_undo(self):
+        from test_paragraphs import make_paragraph_pdf
+        path = os.path.join(self.tmp.name, "paragrafo.pdf")
+        make_paragraph_pdf(path)
+        self.app.open_path(path)
+        run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Recebi" in r.text)
+        class Answer:
+            color = 0
+            paragraph_mode = True
+            def __init__(self, _parent, _text, _color, paragraph=None):
+                assert paragraph is not None
+                self.result = paragraph.text.replace("1.200,00", "100,00").replace("mil e duzentos", "cem")
+        with mock.patch.object(editor_pdf, "TextDialog", Answer), \
+                mock.patch.object(self.root, "wait_window"), \
+                mock.patch.object(editor_pdf.messagebox, "showerror") as error:
+            self.app.edit_text_at((run.bbox[0] + run.bbox[2]) / 2, (run.bbox[1] + run.bbox[3]) / 2)
+        error.assert_not_called()
+        text = self.app.pdf.page(0).get_text()
+        self.assertNotIn("1.200,00", text)
+        self.assertNotIn("mil e duzentos", text)
+        self.assertIn("100,00", text)
+        self.assertEqual(len(self.app.pdf._undo), 1)
+        self.app.undo()
+        self.assertIn("1.200,00", self.app.pdf.page(0).get_text())
+
+    def test_paragraph_dialog_can_choose_local_edit(self):
+        from test_paragraphs import make_paragraph_pdf
+        path = os.path.join(self.tmp.name, "paragrafo.pdf")
+        make_paragraph_pdf(path)
+        self.app.open_path(path)
+        run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Recebi" in r.text)
+        class Answer:
+            color = 0
+            paragraph_mode = False
+            result = run.text.replace("1.200,00", "100,00")
+            def __init__(self, _parent, _text, _color, paragraph=None):
+                assert paragraph is not None
+        with mock.patch.object(editor_pdf, "TextDialog", Answer), \
+                mock.patch.object(self.root, "wait_window"), \
+                mock.patch.object(self.app.pdf, "replace_paragraph") as reflow:
+            self.app.edit_text_at((run.bbox[0] + run.bbox[2]) / 2, (run.bbox[1] + run.bbox[3]) / 2)
+        reflow.assert_not_called()
+        self.assertIn("mil e duzentos", self.app.pdf.page(0).get_text())
 
     def test_remove_signature_by_click_and_undo(self):
         self.app.pdf.add_signature(0, (100, 200, 300, 300), split_png())
