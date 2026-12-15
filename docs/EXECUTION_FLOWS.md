@@ -50,7 +50,7 @@ flowchart TD
 | Clique no canvas | `editor_pdf.py` | `App.on_page_press()` | `App.edit_text_at(x, y)` | Converte `(x, y)` para coordenadas da página |
 | Localizar trecho | `pdf_core.py` | `run_at(page, runs, x, y)` | `TextDialog(...)` | Se não houver texto, exibe aviso de digitalização |
 | Confirmar edição | `editor_pdf.py` | `TextDialog.accept()` | `PdfDocument.replace_text()` | Retorna novo texto e cor |
-| Aplicar no PDF | `pdf_core.py` | `replace_run()` | `_resolve_font()`, `add_redact_annot()`, `apply_redactions()`, `insert_text()` | Em caso de erro, restaura snapshot |
+| Aplicar no PDF | `pdf_core.py` | `PdfDocument.replace_text()` / `replace_run()` | `_resolve_font()`, `add_redact_annot()`, `apply_redactions()`, `insert_text()` | `replace_text()` opera em cópia (`replace_run()` altera o documento recebido), descarta cópia em erro e grava snapshot no sucesso |
 
 ---
 
@@ -75,22 +75,22 @@ flowchart TD
 
 - **Causa raiz:** PDFs frequentemente incorporam fontes como **subconjuntos** (contendo apenas os glifos usados originalmente) ou usam nomes de fontes que não existem no sistema. Ao inserir caracteres novos (como acentos ou letras ausentes no subconjunto), o texto falhava ou saía com glifos corrompidos.
 - **Solução atual (`_resolve_font` e `_validated_font` em `pdf_core.py`):**
-  1. Tenta extrair a fonte incorporada no PDF (`_embedded_font`), verificando se todos os caracteres do novo texto existem nela (`_has_all_glyphs`).
-  2. Se faltar algum glifo ou a fonte não estiver incorporada, busca a fonte equivalente no sistema (`_system_font` em `WINDIR\Fonts` via `SYSTEM_FONTS`) e valida novamente os glifos.
-  3. Se ainda assim falhar, recorre a uma fonte padrão segura (`helv`, `times`, `cour`) e registra um aviso (`EditResult.notice`) exibido ao usuário.
+  1. Busca primeiro a fonte equivalente da mesma família no sistema (`_system_font` em `WINDIR\Fonts` via `SYSTEM_FONTS`) e valida se todos os glifos do novo texto existem nela (`_validated_font`).
+  2. Se não encontrar ou faltar algum glifo, tenta extrair a fonte incorporada no PDF (`_embedded_font`) e valida novamente.
+  3. Se ainda assim falhar, recorre a uma fonte alternativa do sistema ou padrão segura (`helv`, `times`, `cour`) e sinaliza a substituição em `EditResult.similar_font` para a interface avisar o usuário; se todas as candidatas falharem na validação, lança `ValueError` e recusa a edição.
 
 ---
 
 ## 6. Salvar como, fechar e reabrir
 
 - **Proteção do original:** `App.save_dialog()` usa `filedialog.asksaveasfilename` e chama `PdfDocument.save_as(path)` (`doc.save(path, garbage=3, deflate=True)`). O arquivo original não é sobrescrito automaticamente.
-- **Ao fechar:** `App.on_close()` verifica `confirm_discard()` caso `self.pdf.dirty` seja verdadeiro.
+- **Ao fechar:** `App.on_close()` verifica `confirm_discard()` caso `self.pdf.modified` seja verdadeiro.
 
 ---
 
 ## 7. Desfazer (`Ctrl+Z`) e histórico
 
-- Antes de cada alteração bem-sucedida (`merge`, `delete_pages`, `rotate_pages`, `reorder`, `replace_text`, `replace_paragraph`, `add_signature`, `remove_image`), `PdfDocument.snapshot()` salva os bytes do PDF em `self.history` (até `MAX_UNDO = 15`).
+- Antes de cada alteração bem-sucedida (`merge`, `delete_pages`, `rotate_pages`, `reorder`, `replace_text`, `replace_paragraph`, `add_signature`, `remove_image`), `PdfDocument.snapshot()` salva o PDF em arquivo temporário no disco (`self._tmp`) e registra o caminho e `self.modified` em `self._undo` (até `MAX_UNDO = 15`).
 - `App.undo()` chama `PdfDocument.undo()`, que restaura o último snapshot da pilha e atualiza a visualização.
 
 ---

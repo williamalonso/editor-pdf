@@ -40,5 +40,5 @@ Essa separação inicial já isola a lógica de PDF da interface, mas `editor_pd
 | **Fonte incorporada** | Fonte embutida dentro do próprio arquivo PDF (muitas vezes como subconjunto parcial de caracteres). | Fonte empacotada no asset da página. |
 | **Reflow** | Recomposição automática das quebras de linha de um parágrafo quando o texto é alterado. | Quebra de linha automática de um bloco CSS (`word-wrap`). |
 | **Transação** | Padrão usado em `PdfDocument`: opera sobre uma cópia ou gera `snapshot()` antes de alterar, evitando estado corrompido em caso de erro. | `DB::transaction()` no Laravel (com rollback manual via cópia). |
-| **Undo (Desfazer)** | Pilha de snapshots em memória (`history`, até `MAX_UNDO = 15` estados em bytes do PDF) para reverter alterações. | Histórico de estado (ex.: `useReducer` com pilha de estados). |
+| **Undo (Desfazer)** | Pilha de snapshots em disco (`_undo`, até `MAX_UNDO = 15` estados disponíveis para desfazer, gravados em arquivos temporários em `self._tmp`) para reverter alterações sem sobrecarregar a RAM. | Histórico de estado (ex.: `useReducer` com pilha de estados). |
 | **Empacotamento** | Processo de reunir Python, bibliotecas e código em um único `EditorPDF.exe` via PyInstaller. | Build de produção (`vite build`), porém incluindo o runtime inteiro. |

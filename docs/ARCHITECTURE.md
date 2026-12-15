@@ -30,7 +30,7 @@ flowchart TD
 
 1. **Inicialização (`main()` em [editor_pdf.py](../editor_pdf.py)):** configura DPI awareness no Windows (`ctypes.windll.shcore.SetProcessDpiAwareness(1)`), cria `tk.Tk()`, instancia `App(root)`, registra handler global de exceções (`report_error`) e inicia `root.mainloop()`.
 2. **Ciclo de eventos:** orientado a eventos do Tkinter. Cliques, teclas de atalho, rolagem, redimensionamento e movimento do mouse disparam callbacks em `App`.
-3. **Estado do documento:** mantido em `self.pdf` (instância de `PdfDocument` em [pdf_core.py](../pdf_core.py)), que guarda o `pymupdf.Document` atual (`self.doc`), o caminho original (`self.path`), a pilha de desfazer (`self.history`, com limite `MAX_UNDO = 15`) e a flag `self.dirty`.
+3. **Estado do documento:** mantido em `self.pdf` (instância de `PdfDocument` em [pdf_core.py](../pdf_core.py)), que guarda o `pymupdf.Document` atual (`self.doc`), o caminho original (`self.path`), a pilha de desfazer em disco (`self._undo`, com limite `MAX_UNDO = 15`, gravada em `self._tmp`) e a flag `self.modified`.
 4. **Estado da interface:** mantido em `App` (`self.current`, `self.zoom`, `self.mode`, caches `self.runs` e `self.images`, `self.thumb_cache` com limite `THUMB_CACHE = 30`, e estado de posicionamento de assinatura `self.placing`).
 
 ---
@@ -82,7 +82,7 @@ flowchart TD
 - **Trade-offs observados:**
   - *Vantagens:* poucas dependências, inicialização direta, sem processo Node/Chromium embarcado.
   - *Limitações:* visual nativo mais simples do Tkinter, ausência de reatividade declarativa (estilo React) e necessidade de gerenciar manualmente cache e redesenho.
-  - *Impacto em RAM/CPU:* operações transacionais (`_copy_document()`, `snapshot()` em `PdfDocument`) duplicam bytes do PDF em memória (até 15 estados no histórico de undo), e a renderização de páginas em zoom alto gera `Pixmap`s maiores.
+  - *Impacto em RAM/CPU/Disco:* operações transacionais (`_copy_document()`) manipulam cópias em memória, enquanto `snapshot()` em `PdfDocument` grava cada estado de undo em arquivo temporário no disco (`self._tmp`, até 15 estados) para poupar RAM; a renderização de páginas em zoom alto gera `Pixmap`s maiores.
 - **Nota:** não há medições executadas nesta fase; qualquer afirmação de desempenho depende de benchmark futuro.
 
 ### Metodologia sugerida para benchmark futuro
