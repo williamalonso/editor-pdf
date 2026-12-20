@@ -2,6 +2,8 @@
 
 <p align="center">Editor de PDF gratuito, de código aberto e com processamento local.</p>
 
+<p align="center">Versão 1.2.0</p>
+
 ---
 
 ## 🤔 Sobre o projeto
@@ -89,9 +91,10 @@ Se preferir consultar as novidades e versões anteriores, siga os passos abaixo.
 
 ### Limitações importantes
 - **Blocos e parágrafos:** a detecção é conservadora para preservar o documento. Estilos mistos, campos independentes (`Rótulo: valor`), colunas paralelas, tabelas, gráficos sobrepostos, hifenização no fim da linha ou alinhamento incerto mantêm a edição localizada, com explicação. Quando desejar unir linhas que não foram agrupadas automaticamente, utilize **Selecionar linhas...** no modal.
-- **Espaço disponível:** tanto a recomposição de blocos quanto a edição localizada com quebra automática utilizam apenas o espaço livre antes do próximo elemento (textos, imagens, gráficos, tabelas ou anotações). Se o texto ou uma palavra não couber, a alteração é recusada preservando o documento, o histórico de desfazer e o texto digitado para ajuste; outros elementos não são movidos e a fonte não é reduzida automaticamente.
+- **Espaço disponível:** tanto a recomposição de blocos quanto a edição localizada com quebra automática utilizam apenas o espaço livre antes do próximo elemento (textos, imagens, gráficos, tabelas ou anotações). Sequências longas sem espaços podem ser divididas entre linhas, respeitando os limites disponíveis. Se o conteúdo não couber com segurança, a alteração é recusada preservando o documento, o histórico de desfazer e o texto digitado para ajuste; outros elementos não são movidos e a fonte não é reduzida automaticamente.
 - **Fontes:** quando a fonte original não puder ser reutilizada com segurança, é usada uma alternativa compatível, com aviso.
-- **PDFs digitalizados:** documentos escaneados são imagens; seu texto não pode ser corrigido.
+- **PDFs digitalizados:** textos que fazem parte de imagens não podem ser corrigidos. Em documentos híbridos, trechos de texto selecionáveis podem ser editados quando não houver sobreposição impeditiva com imagens.
+- **Tabelas e alinhamento:** a identificação de bordas e áreas livres é conservadora e depende da geometria do PDF. A edição localizada parte da posição original do trecho e não garante a recomposição centralizada ou alinhada à direita. Sequências Unicode complexas podem ter limitações na quebra de linha.
 - **Remoção de assinatura:** aceita imagens que ocupem menos de 60% da página. Imagens maiores são tratadas como digitalização e não podem ser removidas; assinaturas que já fazem parte de uma imagem digitalizada também não saem separadamente.
 
 ---
@@ -209,20 +212,26 @@ No PowerShell, dentro da pasta `editor-pdf`, execute:
 
 Ao final, o executável estará disponível em `dist\EditorPDF.exe`.
 
+> **Importante:** alterações no código-fonte não atualizam automaticamente o executável. Após aprovar os testes, feche instâncias abertas do editor, execute novamente `gerar_exe.bat`, confira a data de modificação do arquivo e valide o novo executável antes de distribuí-lo.
+
 ---
 
 ## 🧪 Testes
 
-Os testes automatizados utilizam o módulo `unittest` da biblioteca padrão do Python e criam seus próprios PDFs em pastas temporárias para validar o núcleo (`pdf_core.py`), a recomposição de parágrafos e a interface (`editor_pdf.py`).
+Os testes automatizados utilizam o módulo `unittest` da biblioteca padrão do Python. A versão 1.2.0 teve **132 testes aprovados no Windows**, incluindo testes unitários, de integração, de regressão e da lógica da interface.
+
+A suíte utiliza PDFs gerados em pastas temporárias e duas fixtures versionadas: `validacao_manual.pdf` (documento sintético de 6 páginas) e `formulario_real_anonimizado.pdf` (formulário anonimizado de 14 páginas). A cobertura inclui reconhecimento de parágrafos, quebra de linhas, expansão em células, preservação de fontes e elementos vizinhos, integridade textual, rollback, desfazer, salvamento e reabertura.
+
+Os testes de interface não substituem uma validação manual do executável distribuído. As fixtures originais devem permanecer intactas durante os testes.
 
 **Windows (PowerShell):**
 ```powershell
-.venv\Scripts\python.exe -m unittest discover tests
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 **Linux:**
 ```bash
-.venv/bin/python -m unittest discover tests
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
 ---
@@ -239,8 +248,15 @@ editor-pdf/
 ├── README.md            # Documentação do projeto
 ├── .gitignore           # Regras para ignorar artefatos locais e arquivos sensíveis
 └── tests/               # Suíte de testes automatizados
+    ├── fixtures/
+    │   ├── validacao_manual.pdf
+    │   └── formulario_real_anonimizado.pdf
+    ├── test_cell_expansion.py
     ├── test_core.py
+    ├── test_extraction_integrity.py
+    ├── test_fixture_integration.py
     ├── test_paragraphs.py
+    ├── test_real_form_fixture.py
     └── test_ui.py
 ```
 
@@ -253,6 +269,7 @@ editor-pdf/
 - **Processamento local:** seus PDFs e assinaturas são processados apenas na sua máquina.
 - **Preserve os originais:** o programa salva sempre via **Salvar como** em um novo arquivo; mantenha cópias de segurança dos documentos importantes.
 - **Não versione documentos reais:** o arquivo `.gitignore` ignora arquivos não rastreados que correspondam a `*.pdf` e arquivos de assinatura (`assinatura*`, `*assinatura*.png`, `*assinatura*.jpg`, `*assinatura*.jpeg`), mas isso **não substitui** a conferência manual antes de um `git add` ou `git commit`. Nunca envie documentos reais em issues ou pull requests.
+- **Fixtures de testes:** utilize somente documentos sintéticos ou previamente anonimizados e revisados para distribuição. Nunca versione o documento real original, dados pessoais ou informações confidenciais.
 - **Conferência final:** após editar e salvar, abra o PDF resultante em um visualizador externo para confirmar que o conteúdo e a formatação estão corretos antes de enviá-lo ou descartá-lo.
 
 ---
