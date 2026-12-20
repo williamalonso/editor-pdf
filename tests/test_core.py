@@ -312,12 +312,58 @@ class TextEdit(Base):
         # Em make_pdf há "Linha de baixo intacta" logo abaixo de "Valor total".
         run = self.find(self.pdf.page(0), "Valor total")
         before = self.pdf.page(0).get_pixmap().samples
-        with self.assertRaisesRegex(ValueError, "não cabe"):
+        with self.assertRaisesRegex(ValueError, "não cabe antes do próximo elemento"):
             self.pdf.replace_text(0, run, "Linha um\nLinha dois que invadiria a linha abaixo")
         self.assertFalse(self.pdf.modified)
         self.assertFalse(self.pdf.can_undo)
         self.assertEqual(before, self.pdf.page(0).get_pixmap().samples)
         self.assertIn("Linha de baixo intacta", self.pdf.page(0).get_text())
+
+    def test_local_replace_rejects_at_page_bottom_without_obstacle(self):
+        # Sem obstáculo abaixo, a recusa deve apontar limite inferior da página e preservar estado.
+        pdf = self._open_single_line_pdf("limite_pagina.pdf", y=818)
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            before = pdf.page(0).get_pixmap().samples
+            with self.assertRaisesRegex(ValueError, "margem inferior da página"):
+                pdf.replace_text(0, run, "Primeira linha\nSegunda linha além da margem inferior")
+            self.assertFalse(pdf.modified)
+            self.assertFalse(pdf.can_undo)
+            self.assertEqual(before, pdf.page(0).get_pixmap().samples)
+            self.assertIn("Linha inicial simples", pdf.page(0).get_text())
+        finally:
+            pdf.close()
+
+    def test_local_replace_respects_thick_degenerate_stroke(self):
+        # Traço horizontal com espessura não nula e bbox degenerada (y0 == y1).
+        def add_thick_line(page):
+            page.draw_line((60, 142), (500, 142), width=8.0)
+
+        pdf = self._open_single_line_pdf("traco_espesso.pdf", extra=add_thick_line)
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            before = pdf.page(0).get_pixmap().samples
+            with self.assertRaisesRegex(ValueError, "não cabe"):
+                pdf.replace_text(0, run, "Linha um\nLinha dois sobre traço espesso")
+            self.assertFalse(pdf.modified)
+            self.assertFalse(pdf.can_undo)
+            self.assertEqual(before, pdf.page(0).get_pixmap().samples)
+        finally:
+            pdf.close()
+
+    def test_local_replace_allows_single_line_above_graphic(self):
+        # Caso positivo: linha única sem colisão com o traço gráfico abaixo.
+        def add_line(page):
+            page.draw_line((60, 148), (500, 148), width=1.0)
+
+        pdf = self._open_single_line_pdf("traco_livre.pdf", extra=add_line)
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            pdf.replace_text(0, run, "Linha atualizada sem colidir")
+            self.assertIn("Linha atualizada sem colidir", pdf.page(0).get_text())
+            self.assertNotIn("Linha inicial simples", pdf.page(0).get_text())
+        finally:
+            pdf.close()
 
     def test_local_replace_respects_adjacent_fields_images_and_graphics(self):
         # Obstáculo à direita (campo adjacente), imagem abaixo e linha gráfica abaixo.

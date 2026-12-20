@@ -98,6 +98,7 @@ class Paragraph:
     last_alignment: str
     bottom: float
     manual: bool = False
+    bottom_reason: str = "element"
 
     @property
     def text(self):
@@ -112,6 +113,37 @@ class Paragraph:
         return tuple(box)
 
 
+def _same_visual_line(a, b):
+    """Indica se dois trechos ocupam a mesma linha visual, tolerando leve encosto vertical entre linhas."""
+    overlap = min(a.bbox[3], b.bbox[3]) - max(a.bbox[1], b.bbox[1])
+    if overlap <= 0:
+        return False
+    min_height = min(a.bbox[3] - a.bbox[1], b.bbox[3] - b.bbox[1])
+    if min_height <= 0:
+        return False
+    return abs(a.origin[1] - b.origin[1]) <= max(a.size, b.size) * 0.45 or overlap > min_height * 0.35
+
+
+def _drawing_rect(drawing, expand_if_degenerate=True):
+    """Retorna o retângulo efetivo de um desenho, considerando traços de espessura não nula e bbox degenerada."""
+    drect = pymupdf.Rect(drawing["rect"]).normalize()
+    if drect.is_infinite:
+        return None
+    has_stroke = drawing.get("color") is not None
+    has_fill = drawing.get("fill") is not None
+    if not has_stroke and not has_fill:
+        return None
+    if drect.x1 < drect.x0 or drect.y1 < drect.y0:
+        return None
+    if drect.x0 == drect.x1 and drect.y0 == drect.y1 and not has_stroke:
+        return None
+    stroke_pad = (drawing.get("width") or 0.0) / 2.0 if has_stroke else 0.0
+    pad = max(1.0, stroke_pad)
+    if drect.is_empty:
+        return (drect + (-pad, -pad, pad, pad)) if expand_if_degenerate else drect
+    return drect
+
+
 def _same_text_style(a, b):
     return (a.font == b.font and abs(a.size - b.size) < .1
             and a.color == b.color and a.flags == b.flags)
@@ -122,10 +154,14 @@ def _looks_like_field(run):
     text = run.text.strip()
     if text.endswith(":"):
         return True
-    match = re.match(r"^([^:.!?;]{1,35}):\s+(.+)$", text)
+    match = re.match(r"^([^:,.!?;]{1,35}):\s+(.+)$", text)
     if match:
+        label = match.group(1).strip()
         value = match.group(2).strip()
-        if len(value.split()) <= 4 and (run.bbox[2] - run.bbox[0]) < 260:
+        if (len(label.split()) <= 3
+                and len(value.split()) <= 4
+                and not value.endswith((".", "!", "?"))
+                and (run.bbox[2] - run.bbox[0]) < 260):
             return True
     return False
 
@@ -193,8 +229,7 @@ def paragraph_at(page, selected):
         nearby = [r for r in runs if 0 < abs(r.origin[1] - selected.origin[1]) < size * 2.1
                   and r.bbox[0] < selected.bbox[2]
                   and r.bbox[2] > selected.bbox[0]]
-        same_line = [r for r in runs if r is not selected
-                     and r.bbox[1] < selected.bbox[3] and r.bbox[3] > selected.bbox[1]]
+        same_line = [r for r in runs if r is not selected and _same_visual_line(selected, r)]
         mixed_warning = ("O bloco possui estilos mistos que não podem ser unificados com segurança. "
                          "Edite somente o trecho clicado; o restante será preservado.")
         warning = "Agrupamento ou alinhamento incerto. Edite somente o trecho clicado; o restante será preservado."
@@ -250,7 +285,7 @@ def paragraph_at(page, selected):
             line_width = line.bbox[2] - line.bbox[0]
             if (i < len(lines) - 1
                     and line.text.rstrip().endswith((".", "!", "?", ";"))
-                    and line_width < width * .85):
+                    and line_width < width * .80):
                 groups.append(group)
                 group = []
         if group:
@@ -277,23 +312,42 @@ def paragraph_at(page, selected):
                            right, max(r.bbox[3] for r in lines))
         outside = [r for r in runs if all(r is not item for item in lines)]
         # Inclui células sem bordas, estilos mistos na mesma linha e colunas paralelas.
-        same_band_outside = [r for r in outside if box.y0 < r.bbox[3] and r.bbox[1] < box.y1]
+        # Compara por linha visual para evitar falso positivo quando ascender/descender
+        # de linhas vizinhas encostam por menos de 1 pt.
+        same_band_outside = [r for r in outside if any(_same_visual_line(line, r) for line in lines)]
         if same_band_outside:
             if any(r.bbox[0] <= box.x1 + size * 1.5 and r.bbox[2] >= box.x0 - size * 1.5
                    and not _same_text_style(lines[0], r) for r in same_band_outside):
                 return None, mixed_warning
             return None, warning
-        obstacles = [pymupdf.Rect(r.bbox) for r in outside]
-        obstacles += [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
-        obstacles += [pymupdf.Rect(d["rect"]) + (-1, -1, 1, 1) for d in page.get_drawings()]
-        obstacles += [pymupdf.Rect(a.rect) for a in (page.annots() or [])]
-        if any(box.intersects(obstacle) for obstacle in obstacles):
+        text_obstacles = [pymupdf.Rect(r.bbox) for r in outside]
+        media_obstacles = [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
+        for d in page.get_drawings():
+            drect = _drawing_rect(d)
+            if drect is not None:
+                media_obstacles.append(drect if pymupdf.Rect(d["rect"]).normalize().is_empty else drect + (-1, -1, 1, 1))
+        media_obstacles += [pymupdf.Rect(a.rect) for a in (page.annots() or [])]
+        if any(box.intersects(obstacle) for obstacle in media_obstacles):
             return None, warning
-        bottom = page.rect.height - 10.0
-        for obstacle in obstacles:
+        # Para textos fora do bloco, exige interseção vertical real (> 1 pt) para não rejeitar
+        # parágrafos vizinhos cujos ascenders/descenders apenas se tocam na entrelinha.
+        for orect in text_obstacles:
+            inter = box & orect
+            if not inter.is_empty and inter.width > 1.0 and inter.height > 1.0:
+                return None, warning
+        obstacles = text_obstacles + media_obstacles
+        page_bottom = page.rect.height - 10.0
+        bottom = page_bottom
+        last_origin_y = max(r.origin[1] for r in lines)
+        for obstacle in media_obstacles:
             if obstacle.x0 < right and obstacle.x1 > box.x0 and obstacle.y0 >= box.y1 - .5:
                 bottom = min(bottom, obstacle.y0 - max(2.0, size * .2))
-        return Paragraph(tuple(lines), left, right, indent, pitch, align, last, bottom), ""
+        for orect in text_obstacles:
+            if orect.x0 < right and orect.x1 > box.x0 and orect.y0 >= last_origin_y - .5:
+                bottom = min(bottom, orect.y0 - max(2.0, size * .2))
+        bottom_reason = "element" if bottom < page_bottom - .01 else "page"
+        return Paragraph(tuple(lines), left, right, indent, pitch, align, last, bottom,
+                         bottom_reason=bottom_reason), ""
 
 
 def build_paragraph_from_runs(page, selected_runs):
@@ -336,15 +390,21 @@ def build_paragraph_from_runs(page, selected_runs):
             return None, "A seleção manual cruza outros textos da página. Ajuste a seleção ou edite trecho a trecho."
         obstacles = [pymupdf.Rect(r.bbox) for r in outside]
         obstacles += [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
-        obstacles += [pymupdf.Rect(d["rect"]) + (-1, -1, 1, 1) for d in page.get_drawings()]
+        for d in page.get_drawings():
+            drect = _drawing_rect(d)
+            if drect is not None:
+                obstacles.append(drect if pymupdf.Rect(d["rect"]).normalize().is_empty else drect + (-1, -1, 1, 1))
         obstacles += [pymupdf.Rect(a.rect) for a in (page.annots() or [])]
         if any(box.intersects(obstacle) for obstacle in obstacles):
             return None, "A seleção manual sobrepõe imagens ou elementos gráficos. Edite trecho a trecho."
-        bottom = page.rect.height - 10.0
+        page_bottom = page.rect.height - 10.0
+        bottom = page_bottom
         for obstacle in obstacles:
             if obstacle.x0 < right and obstacle.x1 > box.x0 and obstacle.y0 >= box.y1 - .5:
                 bottom = min(bottom, obstacle.y0 - max(2.0, size * .2))
-        return Paragraph(tuple(matched), left, right, indent, pitch, align, last, bottom, manual=True), ""
+        bottom_reason = "element" if bottom < page_bottom - .01 else "page"
+        return Paragraph(tuple(matched), left, right, indent, pitch, align, last, bottom,
+                         manual=True, bottom_reason=bottom_reason), ""
 
 
 def _wrap_text_rows(paragraph, text, font):
@@ -389,6 +449,8 @@ def layout_paragraph(paragraph, text, font, rows=None):
         extra = (available - width) / gaps if align == "justify" and gaps else 0
         y = first.origin[1] + i * paragraph.line_height
         if y + max(first.size * .3, first.bbox[3] - first.origin[1]) > paragraph.bottom:
+            if paragraph.bottom_reason == "page":
+                raise ValueError("O texto não cabe antes da margem inferior da página. Reduza o texto ou ajuste a seleção.")
             raise ValueError("O texto não cabe antes do próximo elemento. Reduza o texto ou ajuste a seleção.")
         for piece in pieces:
             if not piece.isspace():
@@ -620,10 +682,14 @@ def _local_area(page, run):
         gap = 2.0 if run.next_x - run_rect.x1 > 2.5 else 0.0
         right = min(right, run.next_x - gap)
 
+    below_candidates = []
     for other in outside_runs:
         orect = pymupdf.Rect(other.bbox)
-        obstacles.append(orect)
-        if orect.y0 < run_rect.y1 and orect.y1 > run_rect.y0 and orect.x0 >= run_rect.x1 - 1.0:
+        same_line = _same_visual_line(run, other)
+        if not same_line:
+            obstacles.append(orect)
+            below_candidates.append((orect, True))
+        elif orect.x0 >= run_rect.x1 - 1.0:
             gap = 2.0 if orect.x0 - run_rect.x1 > 2.5 else 0.0
             right = min(right, orect.x0 - gap)
 
@@ -632,19 +698,22 @@ def _local_area(page, run):
         if irect.contains(run_center):
             continue
         obstacles.append(irect)
+        below_candidates.append((irect, False))
         if irect.y0 < run_rect.y1 and irect.y1 > run_rect.y0 and irect.x0 >= run_rect.x1 - 1.0:
             right = min(right, irect.x0 - max(2.0, size * .2))
 
     for drawing in page.get_drawings():
-        drect = pymupdf.Rect(drawing["rect"])
-        if drect.is_empty:
+        raw_rect = pymupdf.Rect(drawing["rect"]).normalize()
+        drect = _drawing_rect(drawing)
+        if drect is None:
             continue
-        if drect.contains(run_center):
-            right = min(right, drect.x1 - 2.0)
-            bottom = min(bottom, drect.y1 - 2.0)
+        if not raw_rect.is_empty and raw_rect.contains(run_center):
+            right = min(right, raw_rect.x1 - 2.0)
+            bottom = min(bottom, raw_rect.y1 - 2.0)
             continue
-        expanded = drect + (-1, -1, 1, 1)
+        expanded = drect if raw_rect.is_empty else drect + (-1, -1, 1, 1)
         obstacles.append(expanded)
+        below_candidates.append((expanded, False))
         if expanded.y0 < run_rect.y1 and expanded.y1 > run_rect.y0 and expanded.x0 >= run_rect.x1 - 1.0:
             right = min(right, expanded.x0 - 2.0)
 
@@ -653,12 +722,16 @@ def _local_area(page, run):
         if arect.contains(run_center):
             continue
         obstacles.append(arect)
+        below_candidates.append((arect, False))
         if arect.y0 < run_rect.y1 and arect.y1 > run_rect.y0 and arect.x0 >= run_rect.x1 - 1.0:
             right = min(right, arect.x0 - 2.0)
 
-    for obs in obstacles:
-        if obs.x0 < right and obs.x1 > left and obs.y0 >= run_rect.y1 - 1.0:
+    page_bottom = page.rect.height - 10.0
+    for obs, is_text in below_candidates:
+        y_threshold = (run_rect.y0 + size * .4) if is_text else (run_rect.y1 - 1.0)
+        if obs.x0 < right and obs.x1 > left and obs.y0 >= y_threshold:
             bottom = min(bottom, obs.y0 - max(1.5, size * .15))
+    bottom_reason = "element" if bottom < page_bottom - .01 else "page"
 
     spacings = [
         abs(other.origin[1] - run.origin[1])
@@ -668,7 +741,7 @@ def _local_area(page, run):
         and size * 1.0 <= abs(other.origin[1] - run.origin[1]) <= size * 2.0
     ]
     line_height = min(spacings) if spacings else max(size * 1.25, (run_rect.y1 - run_rect.y0) * 1.1)
-    return left, right, line_height, bottom, obstacles
+    return left, right, line_height, bottom, obstacles, bottom_reason
 
 
 def replace_run(doc, page, run, new_text, color=None):
@@ -685,8 +758,9 @@ def replace_run(doc, page, run, new_text, color=None):
         placed = []
         extra_obstacles = ()
         if stripped:
-            left, right, line_height, bottom, obstacles = _local_area(page, run)
-            area = Paragraph((run,), left, right, 0.0, line_height, "left", "left", bottom, manual=True)
+            left, right, line_height, bottom, obstacles, bottom_reason = _local_area(page, run)
+            area = Paragraph((run,), left, right, 0.0, line_height, "left", "left", bottom,
+                             manual=True, bottom_reason=bottom_reason)
             rows = _wrap_text_rows(area, normalized, font)
             if len(rows) == 1:
                 area.bottom = max(bottom, min(page.rect.height - 2.0,

@@ -87,7 +87,7 @@ class Interface(unittest.TestCase):
             result = "Valor total: 9.999 reais"
             color = run.color
 
-            def __init__(self, _parent, text, _color):
+            def __init__(self, _parent, text, _color, paragraph=None, notice=""):
                 assert text == run.text
 
         with mock.patch.object(editor_pdf, "TextDialog", Answer), \
@@ -106,7 +106,7 @@ class Interface(unittest.TestCase):
             result = run.text
             color = 0xc8102e
 
-            def __init__(self, _parent, _text, _color):
+            def __init__(self, _parent, _text, _color, paragraph=None, notice=""):
                 pass
 
         with mock.patch.object(editor_pdf, "TextDialog", Answer), \
@@ -213,8 +213,9 @@ class Interface(unittest.TestCase):
             color = 0
             paragraph_mode = True
 
-            def __init__(self, _parent, _text, _color, paragraph=None):
+            def __init__(self, _parent, _text, _color, paragraph=None, notice=""):
                 captured["paragraph"] = paragraph
+                captured["notice"] = notice
                 self.result = "Bloco inteiro atualizado em conjunto."
 
         with mock.patch.object(editor_pdf, "TextDialog", Answer), \
@@ -222,7 +223,19 @@ class Interface(unittest.TestCase):
             self.app.edit_text_at((run.bbox[0] + run.bbox[2]) / 2, (run.bbox[1] + run.bbox[3]) / 2)
         self.assertIsNotNone(captured.get("paragraph"))
         self.assertEqual(len(captured["paragraph"].runs), 3)
-        self.assertIn("Bloco inteiro atualizado", self.app.pdf.page(0).get_text())
+        self.assertEqual(captured.get("notice"), "")
+        extracted = self.app.pdf.page(0).get_text()
+        self.assertEqual(" ".join(extracted.split()), "Bloco inteiro atualizado em conjunto.")
+        for old_line in ("Primeira linha curta", "Segunda linha curta", "Terceira linha curta"):
+            self.assertNotIn(old_line, extracted)
+        new_runs = sorted(pdf_core.text_runs(self.app.pdf.page(0)), key=lambda r: r.origin[1])
+        self.assertGreaterEqual(len(new_runs), 2)
+        self.assertTrue(all(abs(r.size - 12.0) < 0.1 for r in new_runs))
+        self.assertTrue(all(
+            r.bbox[0] >= captured["paragraph"].left - 0.5
+            and r.bbox[2] <= captured["paragraph"].right + 1.0
+            for r in new_runs
+        ))
 
     def test_explicit_line_selection_flow(self):
         path = os.path.join(self.tmp.name, "manual_ui.pdf")
@@ -239,19 +252,30 @@ class Interface(unittest.TestCase):
                                           (runs[1].bbox[1] + runs[1].bbox[3]) / 2)
         self.assertEqual(len(self.app.selected_runs), 2)
 
+        captured = {}
+
         class Answer:
             color = 0
             paragraph_mode = True
             result = "Texto unificado manualmente"
 
-            def __init__(self, _parent, _text, _color, paragraph=None):
+            def __init__(self, _parent, _text, _color, paragraph=None, notice=""):
                 assert paragraph is not None and paragraph.manual
+                captured["paragraph"] = paragraph
+                captured["notice"] = notice
 
         with mock.patch.object(editor_pdf, "TextDialog", Answer), \
                 mock.patch.object(self.root, "wait_window"):
             self.app.confirm_line_selection()
         self.assertFalse(self.app.selecting_lines)
-        self.assertIn("Texto unificado manualmente", self.app.pdf.page(0).get_text())
+        extracted = self.app.pdf.page(0).get_text()
+        self.assertEqual(" ".join(extracted.split()), "Texto unificado manualmente")
+        self.assertNotIn("Linha A isolada", extracted)
+        self.assertNotIn("Linha B isolada", extracted)
+        new_runs = sorted(pdf_core.text_runs(self.app.pdf.page(0)), key=lambda r: r.origin[1])
+        self.assertGreaterEqual(len(new_runs), 2)
+        self.assertTrue(all(abs(r.size - 12.0) < 0.1 for r in new_runs))
+        self.assertTrue(all(r.bbox[0] >= 71.5 and r.bbox[2] <= captured["paragraph"].right + 1.0 for r in new_runs))
 
     def test_failed_validation_preserves_typed_draft_and_document(self):
         run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Valor" in r.text)
@@ -292,7 +316,7 @@ class Interface(unittest.TestCase):
         class Answer:
             color = 0
             paragraph_mode = True
-            def __init__(self, _parent, _text, _color, paragraph=None):
+            def __init__(self, _parent, _text, _color, paragraph=None, notice=""):
                 assert paragraph is not None
                 self.result = paragraph.text.replace("1.200,00", "100,00").replace("mil e duzentos", "cem")
         with mock.patch.object(editor_pdf, "TextDialog", Answer), \
@@ -318,7 +342,7 @@ class Interface(unittest.TestCase):
             color = 0
             paragraph_mode = False
             result = run.text.replace("1.200,00", "100,00")
-            def __init__(self, _parent, _text, _color, paragraph=None):
+            def __init__(self, _parent, _text, _color, paragraph=None, notice=""):
                 assert paragraph is not None
         with mock.patch.object(editor_pdf, "TextDialog", Answer), \
                 mock.patch.object(self.root, "wait_window"), \

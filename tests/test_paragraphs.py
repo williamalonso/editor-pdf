@@ -381,6 +381,34 @@ class ParagraphTests(unittest.TestCase):
         finally:
             pdf.close()
 
+    def test_colon_in_clause_lines_groups_while_form_fields_stay_separate(self):
+        pdf = self._open_lines_pdf([
+            (48, 120, "Protocolo: 2026-0042"),
+            (48, 136, "Responsável: Equipe técnica"),
+            (48, 152, "Situação: Em análise"),
+            (48, 220, "Item A, etapa 1: registro de conferência."),
+            (48, 236, "Item A, etapa 2: registro de conferência."),
+            (48, 252, "Item A, etapa 3: registro de conferência."),
+        ], name="dois_pontos_clausula.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            for field_run in runs[:3]:
+                para, notice = core.paragraph_at(pdf.page(0), field_run)
+                self.assertIsNone(para)
+                self.assertEqual(notice, "")
+            expected = None
+            for clause_run in runs[3:]:
+                para, notice = core.paragraph_at(pdf.page(0), clause_run)
+                self.assertIsNotNone(para, notice)
+                self.assertEqual(notice, "")
+                self.assertEqual(len(para.runs), 3)
+                if expected is None:
+                    expected = para
+                else:
+                    self.assertEqual(para, expected)
+        finally:
+            pdf.close()
+
     def test_tables_and_columns_are_not_grouped(self):
         pdf = self._open_lines_pdf([
             (72, 150, "Coluna esquerda linha um"),
