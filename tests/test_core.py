@@ -129,10 +129,37 @@ class TextEdit(Base):
         self.assertNotIn("Valor total", self.pdf.page(0).get_text())
 
     def test_long_text_stays_on_page(self):
-        result = self.pdf.replace_text(0, self.find(self.pdf.page(0), "Valor total"), "x" * 300)
-        self.assertTrue(result.shrunk)
-        new = self.find(self.pdf.page(0), "xxx")
-        self.assertLessEqual(new.bbox[2], self.pdf.page(0).rect.x1)
+        # Palavra única maior que a largura disponível deve ser recusada sem encolher fonte.
+        run = self.find(self.pdf.page(0), "Valor total")
+        before = self.pdf.page(0).get_pixmap().samples
+        with self.assertRaises(ValueError):
+            self.pdf.replace_text(0, run, "x" * 300)
+        self.assertFalse(self.pdf.modified)
+        self.assertFalse(self.pdf.can_undo)
+        self.assertEqual(before, self.pdf.page(0).get_pixmap().samples)
+
+        # Texto longo com múltiplas palavras em área livre quebra automaticamente mantendo a fonte.
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((72, 130), "Linha curta original", fontsize=12, fontname="helv")
+        path = self.out("reflow_local.pdf")
+        doc.save(path)
+        doc.close()
+        pdf = pdf_core.PdfDocument(path)
+        try:
+            target = self.find(pdf.page(0), "Linha curta")
+            long_text = " ".join(["palavra longa para testar quebra automática"] * 6)
+            result = pdf.replace_text(0, target, long_text)
+            self.assertFalse(result.shrunk)
+            lines = pdf_core.text_runs(pdf.page(0))
+            self.assertGreaterEqual(len(lines), 2)
+            for line in lines:
+                self.assertAlmostEqual(line.size, 12.0, delta=0.1)
+                self.assertLessEqual(line.bbox[2], pdf.page(0).rect.x1)
+            extracted = pdf.page(0).get_text()
+            self.assertEqual("".join(long_text.split()), "".join(extracted.split()))
+        finally:
+            pdf.close()
 
     def test_neighbor_style_survives(self):
         doc = pymupdf.open()
@@ -206,6 +233,184 @@ class TextEdit(Base):
             pdf.replace_text(0, self.find(pdf.page(0), "Consolas"), "Texto Corrigido")
             pdf.save_as(self.out("embutida2.pdf"))
             self.assertIn("Texto Corrigido", pymupdf.open(self.out("embutida2.pdf"))[0].get_text())
+        finally:
+            pdf.close()
+
+    def _open_single_line_pdf(self, name="single.pdf", y=130, color=(0, 0, 0), rotation=0, extra=None):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((72, y), "Linha inicial simples", fontsize=12, fontname="helv", color=color)
+        if extra:
+            extra(page)
+        page.set_rotation(rotation)
+        path = self.out(name)
+        doc.save(path)
+        doc.close()
+        return pdf_core.PdfDocument(path)
+
+    def test_local_replace_wraps_into_two_lines(self):
+        pdf = self._open_single_line_pdf("duas_linhas.pdf")
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            new_text = ("Este texto localizado é maior que uma única linha na página A4 "
+                        "e deve quebrar automaticamente em duas linhas mantendo o tamanho original.")
+            result = pdf.replace_text(0, run, new_text)
+            self.assertFalse(result.shrunk)
+            lines = pdf_core.text_runs(pdf.page(0))
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(all(abs(r.size - 12.0) < 0.1 for r in lines))
+            self.assertEqual("".join(new_text.split()), "".join(pdf.page(0).get_text().split()))
+        finally:
+            pdf.close()
+
+    def test_local_replace_wraps_into_three_or_more_lines(self):
+        pdf = self._open_single_line_pdf("tres_ou_mais.pdf")
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            new_text = (" ".join(["Conteúdo ampliado para recomposição automática em múltiplas linhas"] * 5))
+            result = pdf.replace_text(0, run, new_text)
+            self.assertFalse(result.shrunk)
+            lines = pdf_core.text_runs(pdf.page(0))
+            self.assertGreaterEqual(len(lines), 3)
+            self.assertTrue(all(abs(r.size - 12.0) < 0.1 for r in lines))
+            self.assertEqual("".join(new_text.split()), "".join(pdf.page(0).get_text().split()))
+        finally:
+            pdf.close()
+
+    def test_local_replace_manual_line_breaks_and_word_wrap(self):
+        pdf = self._open_single_line_pdf("quebra_manual.pdf")
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            new_text = "Primeira linha com acentuação: ação e café.\nSegunda linha manual.\nTerceira linha final."
+            result = pdf.replace_text(0, run, new_text)
+            self.assertFalse(result.shrunk)
+            lines = sorted(pdf_core.text_runs(pdf.page(0)), key=lambda r: r.origin[1])
+            self.assertEqual(len(lines), 3)
+            self.assertIn("ação e café", lines[0].text)
+            self.assertIn("Segunda linha manual", lines[1].text)
+            self.assertIn("Terceira linha final", lines[2].text)
+        finally:
+            pdf.close()
+
+    def test_local_replace_preserves_font_size_position_and_color(self):
+        pdf = self._open_single_line_pdf("cor_pos.pdf", color=(0.04, 0.24, 0.57))
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            original_color = run.color
+            new_text = "Primeira parte preservando cor e posição.\nSegunda parte abaixo."
+            pdf.replace_text(0, run, new_text)
+            lines = sorted(pdf_core.text_runs(pdf.page(0)), key=lambda r: r.origin[1])
+            self.assertEqual(len(lines), 2)
+            self.assertAlmostEqual(lines[0].origin[0], run.origin[0], delta=0.2)
+            self.assertAlmostEqual(lines[0].origin[1], run.origin[1], delta=0.2)
+            self.assertAlmostEqual(lines[1].origin[0], run.origin[0], delta=0.2)
+            self.assertTrue(all(r.color == original_color and abs(r.size - 12.0) < 0.1 for r in lines))
+        finally:
+            pdf.close()
+
+    def test_local_replace_rejects_when_no_vertical_space(self):
+        # Em make_pdf há "Linha de baixo intacta" logo abaixo de "Valor total".
+        run = self.find(self.pdf.page(0), "Valor total")
+        before = self.pdf.page(0).get_pixmap().samples
+        with self.assertRaisesRegex(ValueError, "não cabe"):
+            self.pdf.replace_text(0, run, "Linha um\nLinha dois que invadiria a linha abaixo")
+        self.assertFalse(self.pdf.modified)
+        self.assertFalse(self.pdf.can_undo)
+        self.assertEqual(before, self.pdf.page(0).get_pixmap().samples)
+        self.assertIn("Linha de baixo intacta", self.pdf.page(0).get_text())
+
+    def test_local_replace_respects_adjacent_fields_images_and_graphics(self):
+        # Obstáculo à direita (campo adjacente), imagem abaixo e linha gráfica abaixo.
+        for kind in ("adjacent_field", "image_below", "graphic_below"):
+            with self.subTest(kind=kind):
+                def add_obstacle(page):
+                    if kind == "adjacent_field":
+                        page.insert_text((260, 130), "Coluna 2 intacta", fontsize=12, fontname="helv")
+                    elif kind == "image_below":
+                        page.insert_image((72, 136, 300, 200), stream=split_png())
+                    else:
+                        page.draw_line((60, 136), (500, 136))
+
+                pdf = self._open_single_line_pdf(f"obs_{kind}.pdf", extra=add_obstacle)
+                try:
+                    run = self.find(pdf.page(0), "Linha inicial")
+                    if kind == "adjacent_field":
+                        # Deve quebrar antes de x=260 sem invadir "Coluna 2 intacta".
+                        pdf.replace_text(0, run, "Texto que precisa quebrar antes da coluna ao lado")
+                        lines = [r for r in pdf_core.text_runs(pdf.page(0)) if "Coluna 2" not in r.text]
+                        self.assertGreaterEqual(len(lines), 2)
+                        self.assertTrue(all(r.bbox[2] < 260 for r in lines))
+                        self.assertIn("Coluna 2 intacta", pdf.page(0).get_text())
+                    else:
+                        before = pdf.page(0).get_pixmap().samples
+                        with self.assertRaises(ValueError):
+                            pdf.replace_text(0, run, "Primeira linha\nSegunda linha sobre obstáculo")
+                        self.assertEqual(before, pdf.page(0).get_pixmap().samples)
+                        self.assertFalse(pdf.modified)
+                finally:
+                    pdf.close()
+
+    def test_local_replace_successive_edits_save_reopen_and_undo(self):
+        pdf = self._open_single_line_pdf("sucessivas.pdf")
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            before = pdf.page(0).get_pixmap().samples
+            text1 = "Primeira edição com quebra manual.\nSegunda linha com acento e cedilha: ação."
+            pdf.replace_text(0, run, text1)
+            out = self.out("sucessivas_salvo.pdf")
+            pdf.save_as(out)
+            reopened = pdf_core.PdfDocument(out)
+            try:
+                extracted = reopened.page(0).get_text()
+                self.assertEqual("".join(text1.split()), "".join(extracted.split()))
+            finally:
+                reopened.close()
+            # Segunda edição na primeira linha gerada e depois desfazer.
+            first_line = sorted(pdf_core.text_runs(pdf.page(0)), key=lambda r: r.origin[1])[0]
+            pdf.replace_text(0, first_line, "Primeira linha ajustada novamente.")
+            self.assertIn("ajustada novamente", pdf.page(0).get_text())
+            pdf.undo()
+            self.assertIn("Primeira edição", pdf.page(0).get_text())
+            pdf.undo()
+            self.assertEqual(before, pdf.page(0).get_pixmap().samples)
+            self.assertFalse(pdf.modified)
+        finally:
+            pdf.close()
+
+    def test_local_replace_multiline_on_rotated_page(self):
+        pdf = self._open_single_line_pdf("rotacionado_multi.pdf", rotation=90)
+        try:
+            run = self.find(pdf.page(0), "Linha inicial")
+            text = "Texto em página girada.\nCom segunda linha preservando rotação."
+            pdf.replace_text(0, run, text)
+            self.assertEqual(pdf.page(0).rotation, 90)
+            extracted = pdf.page(0).get_text()
+            self.assertEqual("".join(text.split()), "".join(extracted.split()))
+        finally:
+            pdf.close()
+
+    def test_local_multiline_with_protected_pdf_and_subset_font(self):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_font(fontname="Fixture", fontbuffer=pymupdf.Font("cjk").buffer)
+        page.insert_text((72, 130), "Campo protegido inicial", fontname="Fixture", fontsize=12)
+        doc.subset_fonts()
+        protected = self.out("protegido_multi.pdf")
+        doc.save(protected, encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                 owner_pw="owner", user_pw="reader", permissions=pymupdf.PDF_PERM_PRINT)
+        doc.close()
+        pdf = pdf_core.PdfDocument(protected, "reader")
+        try:
+            with mock.patch.object(pdf_core, "_system_font", return_value=None):
+                run = self.find(pdf.page(0), "Campo protegido")
+                text = "Campo protegido corrigido em duas linhas.\nSegunda linha com ação e café."
+                pdf.replace_text(0, run, text)
+                out = self.out("protegido_multi_out.pdf")
+                pdf.save_as(out)
+            with pymupdf.open(out) as saved:
+                self.assertTrue(saved.needs_pass)
+                self.assertTrue(saved.authenticate("reader"))
+                self.assertEqual("".join(text.split()), "".join(saved[0].get_text().split()))
         finally:
             pdf.close()
 

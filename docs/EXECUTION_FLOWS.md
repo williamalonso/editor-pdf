@@ -41,32 +41,34 @@ flowchart TD
 
 ---
 
-## 3. Corrigir texto localizado
+## 3. Corrigir texto localizado (com quebra automática)
 
-**Resumo:** No modo `text`, o clique converte coordenadas da tela para o PDF (`to_page`), localiza o `TextRun` via `run_at()`, abre `TextDialog`, resolve a fonte e aplica `PdfDocument.replace_text()` de forma transacional.
+**Resumo:** No modo `text`, o clique converte coordenadas da tela para o PDF (`to_page`), localiza o `TextRun` via `run_at()`, destaca o escopo na página e abre `TextDialog` em modo multilinha (`tk.Text` com rolagem). Ao confirmar (`Ctrl+Enter` ou botão **Substituir**), `PdfDocument.replace_text()` resolve a fonte, calcula limites seguros em `_local_area()`, recompõe o texto com `layout_paragraph()` preservando o tamanho original da fonte, valida em página de prova antes de redigir e aplica a alteração de forma transacional. Se o texto não couber ou invadir obstáculos, a alteração é recusada preservando o documento e reabrindo o modal com o rascunho digitado.
 
 | Passo | Arquivo | Classe / Função | Próxima chamada | Resultado / Estado |
 |---|---|---|---|---|
 | Clique no canvas | `editor_pdf.py` | `App.on_page_press()` | `App.edit_text_at(x, y)` | Converte `(x, y)` para coordenadas da página |
-| Localizar trecho | `pdf_core.py` | `run_at(page, runs, x, y)` | `TextDialog(...)` | Se não houver texto, exibe aviso de digitalização |
-| Confirmar edição | `editor_pdf.py` | `TextDialog.accept()` | `PdfDocument.replace_text()` | Retorna novo texto e cor |
-| Aplicar no PDF | `pdf_core.py` | `PdfDocument.replace_text()` / `replace_run()` | `_resolve_font()`, `add_redact_annot()`, `apply_redactions()`, `insert_text()` | `replace_text()` opera em cópia (`replace_run()` altera o documento recebido), descarta cópia em erro e grava snapshot no sucesso |
+| Localizar trecho | `pdf_core.py` | `run_at(page, runs, x, y)` | `App._open_text_editor()` -> `TextDialog(...)` | Destaca a seleção; se não houver texto, exibe aviso de digitalização |
+| Confirmar edição | `editor_pdf.py` | `TextDialog.accept()` | `PdfDocument.replace_text()` | Retorna novo texto (inclusive multilinha) e cor |
+| Aplicar no PDF | `pdf_core.py` | `PdfDocument.replace_text()` / `replace_run()` | `_resolve_font()`, `_local_area()`, `layout_paragraph()`, `_draw_paragraph()`, `apply_redactions()` | Valida layout e glifos em cópia/prova antes de remover; descarta cópia em erro e grava snapshot no sucesso |
 
 ---
 
-## 4. Corrigir parágrafo (detecção, recomposição e fallback)
+## 4. Corrigir bloco/parágrafo (detecção, seleção explícita e recomposição)
 
-**Resumo:** Antes de abrir `TextDialog`, `edit_text_at()` chama `paragraph_at(page, run)`. Se reconhecer prosa com >=3 linhas, estilo uniforme e alinhamento confiável, o diálogo oferece alternar entre **parágrafo completo** e **trecho clicado**.
+**Resumo:** Antes de abrir `TextDialog`, `edit_text_at()` chama `paragraph_at(page, run)`. Se reconhecer um bloco homogêneo com duas ou mais linhas (inclusive negrito uniforme e regiões próximas ao topo/rodapé), estilo uniforme e alinhamento confiável, o diálogo abre com o bloco completo e permite alternar entre **Parágrafo completo** e **Somente trecho clicado**. Quando o agrupamento automático não é confiável, o modal mantém a edição localizada multilinha com explicação e oferece **Selecionar linhas...** para seleção explícita com destaque visual (`build_paragraph_from_runs()`).
 
 ```mermaid
 flowchart TD
     A["edit_text_at(x, y)"] --> B["paragraph_at(page, run)"]
     B -->|Elegível| C["TextDialog com opção Parágrafo / Trecho"]
-    B -->|Não elegível| D["TextDialog apenas localizado (com aviso)"]
+    B -->|Não elegível| D["TextDialog localizado multilinha + Selecionar linhas..."]
+    D -->|Selecionar linhas...| S["Modo seleção explícita -> build_paragraph_from_runs()"]
+    S -->|Válido| C
     C -->|Usuário escolhe Parágrafo| E["PdfDocument.replace_paragraph()"]
     E --> F["layout_paragraph(): quebra linhas + justificação"]
     F -->|Cabe no espaço livre| G["_draw_paragraph() + snapshot"]
-    F -->|Não cabe| H["Recusa alteração, preserva PDF e undo"]
+    F -->|Não cabe| H["Recusa alteração, preserva PDF, undo e rascunho"]
 ```
 
 ---

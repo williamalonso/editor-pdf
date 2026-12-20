@@ -164,15 +164,124 @@ class Interface(unittest.TestCase):
         self.assertEqual(dialog.entry.get("1.0", "end-1c"), run.text)
         self.assertFalse(dialog.paragraph_mode)
         dialog.entry.insert("end", "\nOutra linha")
-        with mock.patch.object(editor_pdf.messagebox, "showerror") as error:
-            dialog.accept()
-        error.assert_called_once()
-        self.assertIsNone(dialog.result)
         dialog.scope.set("paragraph")
         dialog.switch_scope()
         self.assertTrue(dialog.entry.get("1.0", "end-1c").endswith(" Mais texto."))
+        dialog.scope.set("line")
+        dialog.switch_scope()
+        self.assertIn("\nOutra linha", dialog.entry.get("1.0", "end-1c"))
         dialog.accept()
-        self.assertTrue(dialog.paragraph_mode)
+        self.assertFalse(dialog.paragraph_mode)
+        self.assertIn("\nOutra linha", dialog.result)
+
+    def test_single_line_dialog_is_multiline_and_accepts_paste(self):
+        dialog = editor_pdf.TextDialog(self.root, "Linha única", 0)
+        self.pump()
+        self.assertIsInstance(dialog.entry, tk.Text)
+        self.assertIn("linha selecionada", dialog.scope_info.get().lower())
+        dialog.entry.delete("1.0", "end")
+        dialog.entry.insert("1.0", "Primeira linha colada\nSegunda linha colada")
+        dialog.accept()
+        self.assertEqual(dialog.result, "Primeira linha colada\nSegunda linha colada")
+
+    def test_dialog_keyboard_shortcuts_ctrl_enter_and_escape(self):
+        dialog = editor_pdf.TextDialog(self.root, "Texto inicial", 0)
+        self.pump()
+        dialog.entry.insert("end", "\nNova linha")
+        dialog._accept_event()
+        self.assertEqual(dialog.result, "Texto inicial\nNova linha")
+
+        dialog2 = editor_pdf.TextDialog(self.root, "Cancelar texto", 0)
+        self.pump()
+        dialog2.event_generate("<Escape>")
+        self.pump()
+        self.assertIsNone(dialog2.result)
+
+    def test_three_line_block_opens_with_full_content(self):
+        path = os.path.join(self.tmp.name, "tres_linhas.pdf")
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((72, 120), "Primeira linha curta", fontsize=12)
+            page.insert_text((72, 136), "Segunda linha curta", fontsize=12)
+            page.insert_text((72, 152), "Terceira linha curta", fontsize=12)
+            doc.save(path)
+        self.app.open_path(path)
+        run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Segunda" in r.text)
+        captured = {}
+
+        class Answer:
+            color = 0
+            paragraph_mode = True
+
+            def __init__(self, _parent, _text, _color, paragraph=None):
+                captured["paragraph"] = paragraph
+                self.result = "Bloco inteiro atualizado em conjunto."
+
+        with mock.patch.object(editor_pdf, "TextDialog", Answer), \
+                mock.patch.object(self.root, "wait_window"):
+            self.app.edit_text_at((run.bbox[0] + run.bbox[2]) / 2, (run.bbox[1] + run.bbox[3]) / 2)
+        self.assertIsNotNone(captured.get("paragraph"))
+        self.assertEqual(len(captured["paragraph"].runs), 3)
+        self.assertIn("Bloco inteiro atualizado", self.app.pdf.page(0).get_text())
+
+    def test_explicit_line_selection_flow(self):
+        path = os.path.join(self.tmp.name, "manual_ui.pdf")
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((72, 120), "Linha A isolada", fontsize=12)
+            page.insert_text((72, 165), "Linha B isolada", fontsize=12)
+            doc.save(path)
+        self.app.open_path(path)
+        runs = pdf_core.text_runs(self.app.pdf.page(0))
+        self.app.start_line_selection(runs[0])
+        self.assertTrue(self.app.selecting_lines)
+        self.app.toggle_line_selection_at((runs[1].bbox[0] + runs[1].bbox[2]) / 2,
+                                          (runs[1].bbox[1] + runs[1].bbox[3]) / 2)
+        self.assertEqual(len(self.app.selected_runs), 2)
+
+        class Answer:
+            color = 0
+            paragraph_mode = True
+            result = "Texto unificado manualmente"
+
+            def __init__(self, _parent, _text, _color, paragraph=None):
+                assert paragraph is not None and paragraph.manual
+
+        with mock.patch.object(editor_pdf, "TextDialog", Answer), \
+                mock.patch.object(self.root, "wait_window"):
+            self.app.confirm_line_selection()
+        self.assertFalse(self.app.selecting_lines)
+        self.assertIn("Texto unificado manualmente", self.app.pdf.page(0).get_text())
+
+    def test_failed_validation_preserves_typed_draft_and_document(self):
+        run = next(r for r in pdf_core.text_runs(self.app.pdf.page(0)) if "Valor" in r.text)
+        before = self.app.pdf.page(0).get_pixmap().samples
+        drafts = []
+
+        class FirstAttempt:
+            supports_retry = True
+            color = run.color
+            result = "x" * 300
+
+            def set_draft(self, text, scope=None):
+                drafts.append((text, scope))
+
+        class SecondAttempt:
+            supports_retry = True
+            color = run.color
+            result = None
+
+            def set_draft(self, text, scope=None):
+                drafts.append((text, scope))
+
+        with mock.patch.object(editor_pdf, "TextDialog", side_effect=[FirstAttempt(), SecondAttempt()]), \
+                mock.patch.object(self.root, "wait_window"), \
+                mock.patch.object(editor_pdf.messagebox, "showerror") as error:
+            self.app.edit_text_at((run.bbox[0] + run.bbox[2]) / 2, (run.bbox[1] + run.bbox[3]) / 2)
+        error.assert_called_once()
+        self.assertEqual(drafts, [("x" * 300, "line")])
+        self.assertFalse(self.app.pdf.modified)
+        self.assertEqual(before, self.app.pdf.page(0).get_pixmap().samples)
 
     def test_click_paragraph_edits_amount_and_words_in_one_undo(self):
         from test_paragraphs import make_paragraph_pdf

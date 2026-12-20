@@ -33,16 +33,20 @@ def photo_from_pixmap(pix):
 
 
 class TextDialog(tk.Toplevel):
-    """Janela para digitar a correção de um trecho."""
+    """Janela multilinha para digitar a correção de um trecho ou bloco."""
+
+    supports_retry = True
 
     def __init__(self, parent, text, color=0, paragraph=None, notice=""):
         super().__init__(parent)
         self.title("Corrigir texto")
         self.transient(parent)
-        self.resizable(True, bool(paragraph))
+        self.resizable(True, True)
         self.result = None
         self.color = color
+        self.paragraph = paragraph
         self.paragraph_mode = paragraph is not None
+        self.select_lines_requested = False
         self.scope = tk.StringVar(value="paragraph" if paragraph else "line")
         self._texts = {"line": text, "paragraph": paragraph.text if paragraph else text}
         self._active_scope = self.scope.get()
@@ -50,7 +54,7 @@ class TextDialog(tk.Toplevel):
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Digite o texto correto. Deixe vazio para apagar o trecho.").pack(anchor="w")
         if notice:
-            ttk.Label(frame, text=notice, wraplength=620).pack(anchor="w", pady=(6, 0))
+            ttk.Label(frame, text=notice, wraplength=680).pack(anchor="w", pady=(6, 0))
         if paragraph:
             scope = ttk.Frame(frame)
             scope.pack(anchor="w", pady=(8, 0))
@@ -58,19 +62,22 @@ class TextDialog(tk.Toplevel):
                             command=self.switch_scope).pack(side="left")
             ttk.Radiobutton(scope, text="Somente trecho clicado", variable=self.scope, value="line",
                             command=self.switch_scope).pack(side="left", padx=12)
-            labels = {"left": "esquerda", "right": "direita", "center": "centro", "justify": "justificado"}
-            ttk.Label(frame, text=f"Alinhamento detectado: {labels[paragraph.alignment]}. "
-                                 "No parágrafo, Enter cria uma quebra obrigatória; Ctrl+Enter aplica.",
-                      wraplength=680).pack(anchor="w", pady=(6, 0))
+        self.scope_info = tk.StringVar()
+        ttk.Label(frame, textvariable=self.scope_info, wraplength=680).pack(anchor="w", pady=(6, 0))
         self.value = tk.StringVar(value=text)
-        if paragraph:
-            entry = tk.Text(frame, width=90, height=10, wrap="word", font=("Segoe UI", 11), undo=True)
-            entry.insert("1.0", paragraph.text)
-        else:
-            entry = ttk.Entry(frame, textvariable=self.value, width=max(50, min(len(text) + 8, 110)),
-                              font=("Segoe UI", 11))
-        entry.pack(fill="both" if paragraph else "x", expand=bool(paragraph), pady=10)
+
+        editor_frame = ttk.Frame(frame)
+        editor_frame.pack(fill="both", expand=True, pady=10)
+        entry = tk.Text(editor_frame, width=86 if paragraph else 72, height=10 if paragraph else 5,
+                        wrap="word", font=("Segoe UI", 11), undo=True)
+        vscroll = ttk.Scrollbar(editor_frame, orient="vertical", command=entry.yview)
+        entry.configure(yscrollcommand=vscroll.set)
+        vscroll.pack(side="right", fill="y")
+        entry.pack(side="left", fill="both", expand=True)
+        entry.insert("1.0", paragraph.text if paragraph else text)
         self.entry = entry
+        self._update_scope_info()
+
         colors = ttk.Frame(frame)
         colors.pack(anchor="w", pady=(0, 10))
         ttk.Label(colors, text="Cor do texto:").pack(side="left")
@@ -82,16 +89,50 @@ class TextDialog(tk.Toplevel):
                       command=lambda c=option: self.set_color(c)).pack(side="left", padx=2)
         ttk.Button(colors, text="Outra cor...", command=self.pick_color).pack(side="left", padx=(8, 0))
         self.set_color(color)
+
         buttons = ttk.Frame(frame)
-        buttons.pack(anchor="e")
-        ttk.Button(buttons, text="Substituir", command=self.accept).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Cancelar", command=self.destroy).pack(side="left")
-        self.bind("<Control-Return>" if paragraph else "<Return>", lambda _: self.accept())
+        buttons.pack(fill="x")
+        if not paragraph:
+            ttk.Button(buttons, text="Selecionar linhas...",
+                       command=self.request_line_selection).pack(side="left")
+        ttk.Button(buttons, text="Cancelar", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Substituir", command=self.accept).pack(side="right", padx=4)
+        self.bind("<Control-Return>", self._accept_event)
         self.bind("<Escape>", lambda _: self.destroy())
         entry.focus_set()
-        if not paragraph:
-            entry.selection_range(0, "end")
         self.grab_set()
+
+    def _update_scope_info(self):
+        hints = "Enter insere quebra de linha; Ctrl+Enter aplica; Esc cancela."
+        if self.paragraph and self.paragraph_mode:
+            labels = {"left": "esquerda", "right": "direita", "center": "centro", "justify": "justificado"}
+            count = len(self.paragraph.runs)
+            self.scope_info.set(
+                f"Escopo: bloco ({count} linhas, alinhamento {labels[self.paragraph.alignment]}). {hints}"
+            )
+        else:
+            self.scope_info.set(
+                f"Escopo: linha selecionada (com quebra automática de linhas). {hints}"
+            )
+
+    def _accept_event(self, _event=None):
+        self.accept()
+        return "break"
+
+    def set_draft(self, text, scope=None):
+        """Restaura texto digitado após tentativa recusada para permitir ajuste."""
+        if scope in self._texts and self.paragraph:
+            self.scope.set(scope)
+            self._active_scope = scope
+            self.paragraph_mode = scope == "paragraph"
+        self._texts[self._active_scope] = text
+        self.entry.delete("1.0", "end")
+        self.entry.insert("1.0", text)
+        self._update_scope_info()
+
+    def request_line_selection(self):
+        self.select_lines_requested = True
+        self.destroy()
 
     def switch_scope(self):
         self._texts[self._active_scope] = self.entry.get("1.0", "end-1c")
@@ -99,6 +140,7 @@ class TextDialog(tk.Toplevel):
         self.paragraph_mode = self._active_scope == "paragraph"
         self.entry.delete("1.0", "end")
         self.entry.insert("1.0", self._texts[self._active_scope])
+        self._update_scope_info()
 
     def set_color(self, color):
         self.color = color
@@ -111,12 +153,7 @@ class TextDialog(tk.Toplevel):
             self.set_color(int(chosen[1:], 16))
 
     def accept(self):
-        value = self.entry.get("1.0", "end-1c") if isinstance(self.entry, tk.Text) else self.value.get()
-        if not self.paragraph_mode and "\n" in value:
-            messagebox.showerror(APP_TITLE, "A edição localizada aceita uma única linha. "
-                                 "Escolha Parágrafo completo para usar quebras de linha.", parent=self)
-            return
-        self.result = value
+        self.result = self.entry.get("1.0", "end-1c")
         self.destroy()
 
 
@@ -212,6 +249,8 @@ class App:
         self.mode = tk.StringVar(value="view")
         self.signature_png = None
         self.placing = None
+        self.selecting_lines = False
+        self.selected_runs = []
         self.drag = None
         self.thumb_drag = None
         self.resize_job = None
@@ -262,6 +301,13 @@ class App:
         ttk.Button(self.sign_bar, text="Aplicar assinatura", command=self.apply_signature).pack(side="right", padx=4)
         ttk.Label(self.sign_bar, text="Arraste a assinatura até o lugar certo. "
                                       "Use o quadrado azul do canto para mudar o tamanho.").pack(side="left")
+
+        self.select_bar = ttk.Frame(root, padding=(8, 6))
+        ttk.Button(self.select_bar, text="Cancelar", command=self.cancel_line_selection).pack(side="right", padx=4)
+        ttk.Button(self.select_bar, text="Editar selecionadas",
+                   command=self.confirm_line_selection).pack(side="right", padx=4)
+        self.select_label = ttk.Label(self.select_bar, text="")
+        self.select_label.pack(side="left")
 
         footer = ttk.Frame(root)
         footer.pack(side="bottom", fill="x")
@@ -396,6 +442,7 @@ class App:
 
     def close_document(self):
         self.cancel_signature()
+        self.cancel_line_selection()
         if self.pdf:
             self.pdf.close()
         self.pdf = None
@@ -514,6 +561,7 @@ class App:
     def go_to(self, index):
         if self.pdf and 0 <= index < len(self.pdf):
             self.cancel_signature()
+            self.cancel_line_selection()
             self.current = index
             self.selected = {index}
             self.anchor = index
@@ -667,6 +715,7 @@ class App:
         canvas.configure(scrollregion=(0, 0, max(width + 40, canvas.winfo_width()), height + 40))
         canvas.configure(cursor=MODE_CURSORS.get(self.mode.get(), ""))
         self.draw_signature()
+        self.draw_line_selection()
         self.update_status()
         # Libera o cache de renderização, que por padrão pode chegar a 256 MB.
         pymupdf.TOOLS.store_shrink(100)
@@ -713,6 +762,7 @@ class App:
 
     def on_mode_change(self):
         self.cancel_signature()
+        self.cancel_line_selection()
         self.hover_item = None
         self.canvas.delete("hover")
         self.canvas.configure(cursor=MODE_CURSORS.get(self.mode.get(), ""))
@@ -721,6 +771,8 @@ class App:
     def on_escape(self, _event):
         if self.placing:
             self.cancel_signature()
+        elif self.selecting_lines:
+            self.cancel_line_selection()
         elif self.mode.get() != "view":
             self.mode.set("view")
             self.on_mode_change()
@@ -761,6 +813,79 @@ class App:
                                          ox + rect.x1 * self.zoom + 2, oy + rect.y1 * self.zoom + 1,
                                          outline=HOVER_COLOR, width=2, tags="hover")
 
+    def highlight_selection(self, runs):
+        self.canvas.delete("selection")
+        if not self.pdf or not runs:
+            return
+        page = self.pdf.page(self.current)
+        ox, oy = self.origin
+        for run in runs:
+            rect = pdf_core.display_rect(page, run)
+            self.canvas.create_rectangle(ox + rect.x0 * self.zoom - 2, oy + rect.y0 * self.zoom - 1,
+                                         ox + rect.x1 * self.zoom + 2, oy + rect.y1 * self.zoom + 1,
+                                         outline=SELECT_COLOR, width=2, tags="selection")
+
+    def clear_selection_highlight(self):
+        self.canvas.delete("selection")
+
+    def start_line_selection(self, initial_run):
+        self.cancel_signature()
+        self.selecting_lines = True
+        self.selected_runs = [initial_run]
+        self.select_bar.pack(side="top", fill="x", before=self.body)
+        self.draw_line_selection()
+        self.update_status("Selecione as linhas adicionais na página e clique em Editar selecionadas.")
+
+    def draw_line_selection(self):
+        self.canvas.delete("line_select")
+        if not self.selecting_lines or not self.pdf:
+            return
+        count = len(self.selected_runs)
+        label = "1 linha selecionada" if count == 1 else f"{count} linhas selecionadas"
+        self.select_label.configure(
+            text=f"Seleção explícita ({label}). Clique nas linhas desejadas e confirme em Editar selecionadas."
+        )
+        page = self.pdf.page(self.current)
+        ox, oy = self.origin
+        for run in self.selected_runs:
+            rect = pdf_core.display_rect(page, run)
+            self.canvas.create_rectangle(ox + rect.x0 * self.zoom - 2, oy + rect.y0 * self.zoom - 1,
+                                         ox + rect.x1 * self.zoom + 2, oy + rect.y1 * self.zoom + 1,
+                                         outline=SELECT_COLOR, width=2, tags="line_select")
+
+    def toggle_line_selection_at(self, x, y):
+        page = self.pdf.page(self.current)
+        run = pdf_core.run_at(page, self.current_runs(), x, y)
+        if run is None:
+            return
+        existing = next((i for i, item in enumerate(self.selected_runs)
+                         if item.text == run.text and item.bbox == run.bbox), None)
+        if existing is not None:
+            self.selected_runs.pop(existing)
+        else:
+            self.selected_runs.append(run)
+        self.draw_line_selection()
+
+    def confirm_line_selection(self):
+        if not self.selecting_lines or not self.pdf:
+            return
+        page = self.pdf.page(self.current)
+        paragraph, reason = pdf_core.build_paragraph_from_runs(page, self.selected_runs)
+        if paragraph is None:
+            messagebox.showwarning(APP_TITLE, reason)
+            return
+        first_run = paragraph.runs[0]
+        self.cancel_line_selection()
+        self._open_text_editor(first_run, paragraph=paragraph)
+
+    def cancel_line_selection(self):
+        if self.selecting_lines:
+            self.selecting_lines = False
+            self.selected_runs = []
+            self.select_bar.pack_forget()
+            self.canvas.delete("line_select")
+            self.update_status()
+
     def edit_text_at(self, x, y):
         page = self.pdf.page(self.current)
         run = pdf_core.run_at(page, self.current_runs(), x, y)
@@ -770,33 +895,67 @@ class App:
                                                "Ela provavelmente é uma imagem ou foi digitalizada.")
             return
         paragraph, notice = pdf_core.paragraph_at(page, run)
-        options = {"paragraph": paragraph} if paragraph else {"notice": notice} if notice else {}
-        dialog = TextDialog(self.root, run.text, run.color, **options)
-        self.root.wait_window(dialog)
-        use_paragraph = paragraph is not None and getattr(dialog, "paragraph_mode", False)
-        original = paragraph.text if use_paragraph else run.text
-        if dialog.result is None or (dialog.result.strip() == original.strip() and dialog.color == run.color):
-            return
+        self._open_text_editor(run, paragraph=paragraph, notice=notice)
+
+    def _open_text_editor(self, run, paragraph=None, notice=""):
+        draft_text = None
+        draft_color = run.color
+        draft_scope = None
+        current_notice = notice
         try:
-            if use_paragraph:
-                result = self.pdf.replace_paragraph(self.current, paragraph, dialog.result, dialog.color)
-            else:
-                result = self.pdf.replace_text(self.current, run, dialog.result, dialog.color)
-        except Exception as exc:
-            self.refresh_all()
-            self.update_status("Correção cancelada; o documento foi preservado.")
-            messagebox.showerror(APP_TITLE, f"Não foi possível corrigir o texto.\n\n{exc}")
-            return
-        self.refresh_all()
-        notes = []
-        if result.similar_font:
-            notes.append("foi usada a fonte mais parecida disponível")
-        if result.shrunk:
-            notes.append("a letra foi reduzida para caber na página")
-        if result.may_overlap:
-            notes.append("o texto pode ter encostado no trecho seguinte")
-        message = "Texto corrigido"
-        self.update_status(f"{message}: {'; '.join(notes)}." if notes else f"{message}.")
+            while True:
+                self.highlight_selection(paragraph.runs if paragraph else [run])
+                options = {}
+                if paragraph:
+                    options["paragraph"] = paragraph
+                if current_notice:
+                    options["notice"] = current_notice
+                dialog = TextDialog(self.root, run.text, draft_color, **options)
+                if draft_text is not None and getattr(dialog, "supports_retry", False) is True:
+                    dialog.set_draft(draft_text, draft_scope)
+                self.root.wait_window(dialog)
+                if getattr(dialog, "select_lines_requested", False) is True:
+                    self.clear_selection_highlight()
+                    self.start_line_selection(run)
+                    return
+                use_paragraph = paragraph is not None and getattr(dialog, "paragraph_mode", False) is True
+                original = paragraph.text if use_paragraph else run.text
+                if dialog.result is None or (dialog.result.strip() == original.strip() and dialog.color == run.color):
+                    return
+                try:
+                    if use_paragraph:
+                        result = self.pdf.replace_paragraph(self.current, paragraph, dialog.result, dialog.color)
+                    else:
+                        result = self.pdf.replace_text(self.current, run, dialog.result, dialog.color)
+                except ValueError as exc:
+                    self.refresh_all()
+                    self.update_status("Correção cancelada; o documento foi preservado.")
+                    messagebox.showerror(APP_TITLE, f"Não foi possível corrigir o texto.\n\n{exc}")
+                    if getattr(dialog, "supports_retry", False) is True:
+                        draft_text = dialog.result
+                        draft_color = dialog.color
+                        draft_scope = "paragraph" if use_paragraph else "line"
+                        current_notice = str(exc)
+                        continue
+                    return
+                except Exception as exc:
+                    self.refresh_all()
+                    self.update_status("Correção cancelada; o documento foi preservado.")
+                    messagebox.showerror(APP_TITLE, f"Não foi possível corrigir o texto.\n\n{exc}")
+                    return
+                self.refresh_all()
+                notes = []
+                if result.similar_font:
+                    notes.append("foi usada a fonte mais parecida disponível")
+                if result.shrunk:
+                    notes.append("a letra foi reduzida para caber na página")
+                if result.may_overlap:
+                    notes.append("o texto pode ter encostado no trecho seguinte")
+                message = "Texto corrigido"
+                self.update_status(f"{message}: {'; '.join(notes)}." if notes else f"{message}.")
+                return
+        finally:
+            self.clear_selection_highlight()
 
     # ---------- Assinatura ----------
 
@@ -871,6 +1030,9 @@ class App:
                 self.drag = {"kind": "resize"}
             elif sign["x"] <= x <= sign["x"] + sign["w"] and sign["y"] <= y <= sign["y"] + sign["h"]:
                 self.drag = {"kind": "move", "dx": x - sign["x"], "dy": y - sign["y"]}
+            return
+        if self.selecting_lines:
+            self.toggle_line_selection_at(x, y)
             return
         if self.mode.get() == "text":
             self.edit_text_at(x, y)

@@ -76,6 +76,7 @@ class TextRun:
     color: int
     flags: int
     next_x: float | None = None
+    block_no: int | None = None
 
 
 @dataclass
@@ -96,6 +97,7 @@ class Paragraph:
     alignment: str
     last_alignment: str
     bottom: float
+    manual: bool = False
 
     @property
     def text(self):
@@ -115,17 +117,34 @@ def _same_text_style(a, b):
             and a.color == b.color and a.flags == b.flags)
 
 
+def _looks_like_field(run):
+    """Identifica campos curtos no formato 'Rótulo: valor' para evitar agrupamento indevido."""
+    text = run.text.strip()
+    if text.endswith(":"):
+        return True
+    match = re.match(r"^([^:.!?;]{1,35}):\s+(.+)$", text)
+    if match:
+        value = match.group(2).strip()
+        if len(value.split()) <= 4 and (run.bbox[2] - run.bbox[0]) < 260:
+            return True
+    return False
+
+
 def _paragraph_alignment(page, lines):
-    tolerance = max(1.5, lines[0].size * .15)
+    tolerance = max(2.0, lines[0].size * .22)
     lefts = [r.origin[0] for r in lines]
     rights = [r.bbox[2] for r in lines]
     centers = [(a + b) / 2 for a, b in zip(lefts, rights)]
     stable = lambda values: max(values) - min(values) <= tolerance
-    left = median(lefts[1:])
+    left = median(lefts[1:]) if len(lines) > 1 else lefts[0]
     right = max(rights)
-    if stable(lefts[1:]) and stable(rights[:-1]):
+    if len(lines) >= 2 and stable(lefts[1:]) and (len(lines) == 2 or stable(rights[:-1])):
         # Margens iguais sozinhas não provam justificação: exige espaços expandidos.
-        nominal = pymupdf.Font("tiro" if _fallback_family(lines[0]) == "timesnewroman" else "helv")
+        bold = bool(lines[0].flags & 16) or "bold" in lines[0].font.lower()
+        if _fallback_family(lines[0]) == "timesnewroman":
+            nominal = pymupdf.Font("tibo" if bold else "tiro")
+        else:
+            nominal = pymupdf.Font("hebo" if bold else "helv")
         space = nominal.text_length(" ", fontsize=lines[0].size)
         gaps = []
         for line in lines[:-1]:
@@ -134,7 +153,7 @@ def _paragraph_alignment(page, lines):
                             and w[0] >= line.bbox[0] - tolerance
                             and w[2] <= line.bbox[2] + tolerance), key=lambda w: w[0])
             gaps.extend(b[0] - a[2] for a, b in zip(words, words[1:]))
-        if gaps and median(gaps) > space * 1.22:
+        if gaps and median(gaps) > space * 1.22 and (len(lines) >= 3 or rights[0] >= rights[1] - tolerance):
             if abs(lefts[-1] - left) <= tolerance:
                 last = "left"
             elif abs(rights[-1] - right) <= tolerance:
@@ -143,23 +162,25 @@ def _paragraph_alignment(page, lines):
                 last = "center"
             else:
                 return None
-            return left, right, lefts[0] - left, "justify", last
+            indent = 0.0 if abs(lefts[0] - left) <= tolerance else lefts[0] - left
+            return left, right, indent, "justify", last
     if stable(centers) and not stable(lefts):
-        return min(lefts), max(rights), 0, "center", "center"
+        return min(lefts), max(rights), 0.0, "center", "center"
     if stable(rights) and not stable(lefts):
-        return min(lefts), max(rights), 0, "right", "right"
-    if stable(lefts[1:]) and abs(lefts[0] - left) <= (right - left) * .25:
-        # Um parágrafo alinhado à esquerda precisa de margem direita irregular.
-        if not stable(rights[:-1]):
-            return left, right, lefts[0] - left, "left", "left"
+        return min(lefts), max(rights), 0.0, "right", "right"
+    if stable(lefts):
+        return median(lefts), right, 0.0, "left", "left"
+    if len(lines) >= 2 and stable(lefts[1:]) and abs(lefts[0] - left) <= max(36.0, (right - left) * .25):
+        return left, right, lefts[0] - left, "left", "left"
     return None
 
 
 def paragraph_at(page, selected):
     """Retorna (parágrafo, aviso). Na dúvida, mantém a edição localizada.
 
-    Exige três linhas de prosa, estilo uniforme e passo regular. Não atravessa
-    colunas, linhas curtas terminadas, mudanças de recuo ou espaços de parágrafo.
+    Reconhece blocos homogêneos com duas ou mais linhas, estilo uniforme e
+    continuidade visual/estrutural. Não atravessa colunas, tabelas, campos
+    independentes, estilos mistos ou obstáculos gráficos.
     """
     with _Unrotated(page):
         runs = sorted(text_runs(page), key=lambda r: (round(r.origin[1], 1), r.origin[0]))
@@ -167,25 +188,41 @@ def paragraph_at(page, selected):
                       if r.text == selected.text and pymupdf.Rect(r.bbox) == pymupdf.Rect(selected.bbox)), None)
         if index is None:
             return None, "O texto mudou. Selecione o trecho novamente."
+        selected = runs[index]
         size = selected.size
-        nearby = [r for r in runs if 0 < abs(r.origin[1] - selected.origin[1]) < size * 2
-                  and pymupdf.Rect(r.bbox).x0 < selected.bbox[2]
+        nearby = [r for r in runs if 0 < abs(r.origin[1] - selected.origin[1]) < size * 2.1
+                  and r.bbox[0] < selected.bbox[2]
                   and r.bbox[2] > selected.bbox[0]]
-        if ((len(selected.text.split()) < 4 or selected.bbox[2] - selected.bbox[0] < 140)
-                and not any(len(r.text.split()) >= 4 and r.bbox[2] - r.bbox[0] >= 140 for r in nearby)):
-            return None, ""
+        same_line = [r for r in runs if r is not selected
+                     and r.bbox[1] < selected.bbox[3] and r.bbox[3] > selected.bbox[1]]
+        mixed_warning = ("O bloco possui estilos mistos que não podem ser unificados com segurança. "
+                         "Edite somente o trecho clicado; o restante será preservado.")
         warning = "Agrupamento ou alinhamento incerto. Edite somente o trecho clicado; o restante será preservado."
-        if (selected.flags & 16 or size > 18 or selected.bbox[1] < page.rect.height * .12
-                or selected.bbox[3] > page.rect.height * .88):
+        if _looks_like_field(selected):
+            return None, ""
+        if any(r.bbox[0] <= selected.bbox[2] + size * 1.5 and r.bbox[2] >= selected.bbox[0] - size * 1.5
+               and not _same_text_style(selected, r) for r in same_line):
+            return None, mixed_warning
+        if same_line:
             return None, warning if nearby else ""
 
         def connected(a, b):
+            if _looks_like_field(a) or _looks_like_field(b):
+                return False
             dy = b.origin[1] - a.origin[1]
+            if not (size * .95 <= dy <= size * 2.05):
+                return False
+            if not _same_text_style(a, b):
+                return False
             overlap = min(a.bbox[2], b.bbox[2]) - max(a.bbox[0], b.bbox[0])
-            width = min(a.bbox[2] - a.bbox[0], b.bbox[2] - b.bbox[0])
-            return (_same_text_style(a, b) and size * 1.05 <= dy <= size * 1.8
-                    and overlap >= width * .65 and len(a.text.split()) >= 4
-                    and not a.text.rstrip().endswith(("-", "\u00ad", ":")))
+            min_width = min(a.bbox[2] - a.bbox[0], b.bbox[2] - b.bbox[0])
+            same_block = a.block_no is not None and a.block_no == b.block_no
+            min_overlap = min_width * (.4 if same_block else .55)
+            if overlap < min_overlap:
+                return False
+            if a.text.rstrip().endswith(("-", "\u00ad", ":")):
+                return False
+            return True
 
         start, stop = index, index + 1
         while start > 0 and connected(runs[start - 1], runs[start]):
@@ -193,27 +230,44 @@ def paragraph_at(page, selected):
         while stop < len(runs) and connected(runs[stop - 1], runs[stop]):
             stop += 1
         lines = runs[start:stop]
-        if len(lines) < 3:
-            return None, warning if nearby else ""
+        if len(lines) < 2:
+            has_mixed_neighbor = any(
+                not _same_text_style(selected, r) and not _looks_like_field(r)
+                and abs(r.size - size) < 4
+                and selected.block_no is not None and r.block_no == selected.block_no
+                for r in nearby
+            )
+            if has_mixed_neighbor:
+                return None, mixed_warning
+            has_similar_neighbor = any(_same_text_style(selected, r) and not _looks_like_field(r) for r in nearby)
+            return None, warning if has_similar_neighbor else ""
+
         # Uma linha curta encerrada delimita o parágrafo mesmo sem linha em branco.
         width = max(r.bbox[2] - r.bbox[0] for r in lines)
-        if any(r.text.rstrip().endswith((".", "!", "?", ";"))
-               and r.bbox[2] - r.bbox[0] >= width * .88 for r in lines[:-1]):
-            return None, warning  # Quebra intencional e quebra visual indistinguíveis.
         groups, group = [], []
-        for line in lines:
+        for i, line in enumerate(lines):
             group.append(line)
-            if line.text.rstrip().endswith((".", "!", "?", ";")) and line.bbox[2] - line.bbox[0] < width * .88:
+            line_width = line.bbox[2] - line.bbox[0]
+            if (i < len(lines) - 1
+                    and line.text.rstrip().endswith((".", "!", "?", ";"))
+                    and line_width < width * .85):
                 groups.append(group)
                 group = []
         if group:
             groups.append(group)
-        lines = next(g for g in groups if any(r is runs[index] for r in g))
-        if (len(lines) < 3 or any(len(r.text.split()) < 4 for r in lines[:-1])
-                or any(r.text.rstrip().endswith(("-", "\u00ad")) for r in lines)):
+        lines = next(g for g in groups if any(r is selected for r in g))
+        if len(lines) < 2 or any(r.text.rstrip().endswith(("-", "\u00ad")) for r in lines):
             return None, warning
+        if len(lines) == 2:
+            w0 = lines[0].bbox[2] - lines[0].bbox[0]
+            w1 = lines[1].bbox[2] - lines[1].bbox[0]
+            words0 = len(lines[0].text.split())
+            words1 = len(lines[1].text.split())
+            if words0 < 2 or (words0 < 3 and words1 < 2) or max(w0, w1) < size * 5:
+                return None, warning
         pitch = median(b.origin[1] - a.origin[1] for a, b in zip(lines, lines[1:]))
-        if any(abs(b.origin[1] - a.origin[1] - pitch) > size * .12 for a, b in zip(lines, lines[1:])):
+        if any(abs(b.origin[1] - a.origin[1] - pitch) > max(2.0, size * .22)
+               for a, b in zip(lines, lines[1:])):
             return None, warning
         alignment = _paragraph_alignment(page, lines)
         if alignment is None:
@@ -222,8 +276,12 @@ def paragraph_at(page, selected):
         box = pymupdf.Rect(min(left, left + indent), min(r.bbox[1] for r in lines),
                            right, max(r.bbox[3] for r in lines))
         outside = [r for r in runs if all(r is not item for item in lines)]
-        # Inclui células sem bordas e colunas paralelas, mesmo fora da caixa.
-        if any(box.y0 < r.bbox[3] and r.bbox[1] < box.y1 for r in outside):
+        # Inclui células sem bordas, estilos mistos na mesma linha e colunas paralelas.
+        same_band_outside = [r for r in outside if box.y0 < r.bbox[3] and r.bbox[1] < box.y1]
+        if same_band_outside:
+            if any(r.bbox[0] <= box.x1 + size * 1.5 and r.bbox[2] >= box.x0 - size * 1.5
+                   and not _same_text_style(lines[0], r) for r in same_band_outside):
+                return None, mixed_warning
             return None, warning
         obstacles = [pymupdf.Rect(r.bbox) for r in outside]
         obstacles += [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
@@ -231,32 +289,94 @@ def paragraph_at(page, selected):
         obstacles += [pymupdf.Rect(a.rect) for a in (page.annots() or [])]
         if any(box.intersects(obstacle) for obstacle in obstacles):
             return None, warning
-        bottom = page.rect.height * .88
+        bottom = page.rect.height - 10.0
         for obstacle in obstacles:
-            if obstacle.x0 < right and obstacle.x1 > box.x0 and obstacle.y0 >= box.y1:
-                bottom = min(bottom, obstacle.y0 - max(2, size * .2))
+            if obstacle.x0 < right and obstacle.x1 > box.x0 and obstacle.y0 >= box.y1 - .5:
+                bottom = min(bottom, obstacle.y0 - max(2.0, size * .2))
         return Paragraph(tuple(lines), left, right, indent, pitch, align, last, bottom), ""
 
 
-def layout_paragraph(paragraph, text, font):
-    """Mede tudo antes de apagar. Novas quebras explícitas são obrigatórias."""
-    if any(ch.isspace() and ch not in " \n\u00a0" for ch in text):
+def build_paragraph_from_runs(page, selected_runs):
+    """Monta um Paragraph a partir de linhas escolhidas explicitamente pelo usuário."""
+    with _Unrotated(page):
+        runs = sorted(text_runs(page), key=lambda r: (round(r.origin[1], 1), r.origin[0]))
+        matched = []
+        for wanted in selected_runs:
+            found = next((r for r in runs
+                          if r.text == wanted.text and pymupdf.Rect(r.bbox) == pymupdf.Rect(wanted.bbox)), None)
+            if found is None:
+                return None, "O texto mudou. Selecione as linhas novamente."
+            if all(found is not item for item in matched):
+                matched.append(found)
+        if len(matched) < 2:
+            return None, "Selecione pelo menos duas linhas para editar em conjunto."
+        matched.sort(key=lambda r: (round(r.origin[1], 1), r.origin[0]))
+        first = matched[0]
+        size = first.size
+        if any(not _same_text_style(first, r) for r in matched[1:]):
+            return None, ("As linhas selecionadas possuem estilos mistos (fontes, tamanhos ou cores diferentes) "
+                          "e não podem ser unificadas com segurança. Edite trecho a trecho.")
+        if any(b.origin[1] - a.origin[1] < size * .6 for a, b in zip(matched, matched[1:])):
+            return None, "Selecione apenas um trecho por linha vertical."
+        pitch = median(b.origin[1] - a.origin[1] for a, b in zip(matched, matched[1:]))
+        if pitch <= 0:
+            pitch = size * 1.25
+        alignment = _paragraph_alignment(page, matched)
+        if alignment is None:
+            left = min(r.origin[0] for r in matched)
+            right = max(r.bbox[2] for r in matched)
+            indent = 0.0
+            align = last = "left"
+        else:
+            left, right, indent, align, last = alignment
+        box = pymupdf.Rect(min(left, left + indent), min(r.bbox[1] for r in matched),
+                           right, max(r.bbox[3] for r in matched))
+        outside = [r for r in runs if all(r is not item for item in matched)]
+        if any(box.intersects(pymupdf.Rect(r.bbox)) for r in outside):
+            return None, "A seleção manual cruza outros textos da página. Ajuste a seleção ou edite trecho a trecho."
+        obstacles = [pymupdf.Rect(r.bbox) for r in outside]
+        obstacles += [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
+        obstacles += [pymupdf.Rect(d["rect"]) + (-1, -1, 1, 1) for d in page.get_drawings()]
+        obstacles += [pymupdf.Rect(a.rect) for a in (page.annots() or [])]
+        if any(box.intersects(obstacle) for obstacle in obstacles):
+            return None, "A seleção manual sobrepõe imagens ou elementos gráficos. Edite trecho a trecho."
+        bottom = page.rect.height - 10.0
+        for obstacle in obstacles:
+            if obstacle.x0 < right and obstacle.x1 > box.x0 and obstacle.y0 >= box.y1 - .5:
+                bottom = min(bottom, obstacle.y0 - max(2.0, size * .2))
+        return Paragraph(tuple(matched), left, right, indent, pitch, align, last, bottom, manual=True), ""
+
+
+def _wrap_text_rows(paragraph, text, font):
+    """Divide o texto em linhas respeitando quebras manuais e largura disponível."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(ch.isspace() and ch not in " \n\u00a0" for ch in normalized):
         raise ValueError("Use espaços e quebras de linha; tabulações não podem ser recompostas com segurança.")
     first = paragraph.runs[0]
     rows = []
-    for segment in text.strip().split("\n") if text.strip() else []:
+    for segment in normalized.strip().split("\n") if normalized.strip() else []:
         pending = []
         for word in re.findall(r"[^ \n]+ *", segment.strip()):
             limit = paragraph.right - paragraph.left - (paragraph.indent if not rows else 0)
+            if limit <= 0:
+                raise ValueError("Não há largura livre suficiente para recompor o texto neste ponto.")
             trial = "".join(pending) + word.rstrip(" ")
             if pending and font.text_length(trial, fontsize=first.size) > limit + .01:
                 rows.append(("".join(pending).rstrip(" "), False))
                 pending = []
                 limit = paragraph.right - paragraph.left
             if font.text_length(word.rstrip(" "), fontsize=first.size) > limit + .01:
-                raise ValueError("Uma palavra não cabe na largura original. O parágrafo foi preservado.")
+                raise ValueError("Uma palavra não cabe na largura disponível. O texto original foi preservado.")
             pending.append(word)
         rows.append(("".join(pending).rstrip(" "), True))
+    return rows
+
+
+def layout_paragraph(paragraph, text, font, rows=None):
+    """Mede tudo antes de apagar. Novas quebras explícitas são obrigatórias."""
+    if rows is None:
+        rows = _wrap_text_rows(paragraph, text, font)
+    first = paragraph.runs[0]
     placed = []
     for i, (line, final) in enumerate(rows):
         x0 = paragraph.left + (paragraph.indent if i == 0 else 0)
@@ -269,7 +389,7 @@ def layout_paragraph(paragraph, text, font):
         extra = (available - width) / gaps if align == "justify" and gaps else 0
         y = first.origin[1] + i * paragraph.line_height
         if y + max(first.size * .3, first.bbox[3] - first.origin[1]) > paragraph.bottom:
-            raise ValueError("O texto não cabe antes do próximo elemento. Reduza o texto ou edite somente a linha.")
+            raise ValueError("O texto não cabe antes do próximo elemento. Reduza o texto ou ajuste a seleção.")
         for piece in pieces:
             if not piece.isspace():
                 placed.append((piece, x, y))
@@ -305,7 +425,7 @@ def _style(span):
     return span["font"], round(span["size"], 2), span["color"]
 
 
-def _finish_run(pieces, runs):
+def _finish_run(pieces, runs, block_no=None):
     text = "".join(s["text"] for s in pieces).rstrip()
     if not text.strip():
         return
@@ -320,7 +440,7 @@ def _finish_run(pieces, runs):
         text = text.lstrip()
         first = styled
     runs.append(TextRun(text, tuple(rect), tuple(first["origin"]), styled["font"],
-                        styled["size"], styled["color"], styled["flags"]))
+                        styled["size"], styled["color"], styled["flags"], block_no=block_no))
 
 
 def text_runs(page):
@@ -328,7 +448,8 @@ def text_runs(page):
     runs = []
     with _Unrotated(page):
         data = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
-    for block in data["blocks"]:
+    for block_idx, block in enumerate(data["blocks"]):
+        block_no = block.get("number", block_idx)
         for line in block.get("lines", []):
             if abs(line["dir"][1]) > 0.01 or line["dir"][0] <= 0:
                 continue
@@ -337,11 +458,11 @@ def text_runs(page):
             for span in line["spans"]:
                 current = next((s for s in pieces if s["text"].strip()), None)
                 if span["text"].strip() and current and _style(span) != _style(current):
-                    _finish_run(pieces, line_runs)
+                    _finish_run(pieces, line_runs, block_no=block_no)
                     pieces = []
                 pieces.append(span)
             if pieces:
-                _finish_run(pieces, line_runs)
+                _finish_run(pieces, line_runs, block_no=block_no)
             for run, following in zip(line_runs, line_runs[1:]):
                 run.next_x = following.bbox[0]
             runs.extend(line_runs)
@@ -481,99 +602,174 @@ def _resolve_font(doc, page, run, text):
     raise ValueError("Nenhuma fonte segura consegue representar todos os caracteres deste texto.")
 
 
+def _local_area(page, run):
+    """Calcula área segura horizontal e vertical para edição localizada com quebra automática."""
+    runs = text_runs(page)
+    outside_runs = [r for r in runs
+                    if not (r.text == run.text and pymupdf.Rect(r.bbox) == pymupdf.Rect(run.bbox))]
+    size = run.size
+    left = run.origin[0]
+    run_rect = pymupdf.Rect(run.bbox)
+    run_center = pymupdf.Point((run_rect.x0 + run_rect.x1) / 2, (run_rect.y0 + run_rect.y1) / 2)
+    default_margin = max(10.0, min(left, 36.0))
+    right = max(page.rect.x1 - default_margin, min(page.rect.x1 - 10.0, run_rect.x1))
+    bottom = page.rect.height - 10.0
+    obstacles = []
+
+    if run.next_x is not None and run.next_x > left:
+        gap = 2.0 if run.next_x - run_rect.x1 > 2.5 else 0.0
+        right = min(right, run.next_x - gap)
+
+    for other in outside_runs:
+        orect = pymupdf.Rect(other.bbox)
+        obstacles.append(orect)
+        if orect.y0 < run_rect.y1 and orect.y1 > run_rect.y0 and orect.x0 >= run_rect.x1 - 1.0:
+            gap = 2.0 if orect.x0 - run_rect.x1 > 2.5 else 0.0
+            right = min(right, orect.x0 - gap)
+
+    for info in page.get_image_info():
+        irect = pymupdf.Rect(info["bbox"])
+        if irect.contains(run_center):
+            continue
+        obstacles.append(irect)
+        if irect.y0 < run_rect.y1 and irect.y1 > run_rect.y0 and irect.x0 >= run_rect.x1 - 1.0:
+            right = min(right, irect.x0 - max(2.0, size * .2))
+
+    for drawing in page.get_drawings():
+        drect = pymupdf.Rect(drawing["rect"])
+        if drect.is_empty:
+            continue
+        if drect.contains(run_center):
+            right = min(right, drect.x1 - 2.0)
+            bottom = min(bottom, drect.y1 - 2.0)
+            continue
+        expanded = drect + (-1, -1, 1, 1)
+        obstacles.append(expanded)
+        if expanded.y0 < run_rect.y1 and expanded.y1 > run_rect.y0 and expanded.x0 >= run_rect.x1 - 1.0:
+            right = min(right, expanded.x0 - 2.0)
+
+    for annot in (page.annots() or []):
+        arect = pymupdf.Rect(annot.rect)
+        if arect.contains(run_center):
+            continue
+        obstacles.append(arect)
+        if arect.y0 < run_rect.y1 and arect.y1 > run_rect.y0 and arect.x0 >= run_rect.x1 - 1.0:
+            right = min(right, arect.x0 - 2.0)
+
+    for obs in obstacles:
+        if obs.x0 < right and obs.x1 > left and obs.y0 >= run_rect.y1 - 1.0:
+            bottom = min(bottom, obs.y0 - max(1.5, size * .15))
+
+    spacings = [
+        abs(other.origin[1] - run.origin[1])
+        for other in outside_runs
+        if abs(other.size - size) <= 0.5
+        and other.bbox[0] < right and other.bbox[2] > left
+        and size * 1.0 <= abs(other.origin[1] - run.origin[1]) <= size * 2.0
+    ]
+    line_height = min(spacings) if spacings else max(size * 1.25, (run_rect.y1 - run_rect.y0) * 1.1)
+    return left, right, line_height, bottom, obstacles
+
+
 def replace_run(doc, page, run, new_text, color=None):
-    """Remove o trecho de verdade e escreve o novo texto na mesma posição."""
+    """Remove o trecho de verdade e escreve o novo texto com quebra automática segura."""
     result = EditResult()
-    new_text = new_text.strip()
+    normalized = new_text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = normalized.strip()
     color = run.color if color is None else color
-    if new_text:
-        font, source, result.similar_font = _resolve_font(doc, page, run, new_text)
+    font = source = None
+    if stripped:
+        font, source, result.similar_font = _resolve_font(doc, page, run, stripped)
     with _Unrotated(page):
+        area = None
+        placed = []
+        extra_obstacles = ()
+        if stripped:
+            left, right, line_height, bottom, obstacles = _local_area(page, run)
+            area = Paragraph((run,), left, right, 0.0, line_height, "left", "left", bottom, manual=True)
+            rows = _wrap_text_rows(area, normalized, font)
+            if len(rows) == 1:
+                area.bottom = max(bottom, min(page.rect.height - 2.0,
+                                              max(run.bbox[3], run.origin[1] + run.size * .45)))
+            else:
+                extra_obstacles = tuple(obstacles)
+            placed = layout_paragraph(area, normalized, font, rows=rows)
+            with pymupdf.open() as probe:
+                target = probe.new_page(width=page.rect.width, height=page.rect.height)
+                _draw_paragraph(target, area, placed, font, source, color,
+                                obstacles=extra_obstacles, check_clip_exact=True)
+
         rect = pymupdf.Rect(run.bbox)
         middle = (rect.y0 + rect.y1) / 2
         band = max(run.size * 0.12, 0.5)
         # Faixa estreita para não atingir as linhas vizinhas nem o trecho ao lado.
-        target = pymupdf.Rect(rect.x0 + 0.2, middle - band, rect.x1 - 0.2, middle + band)
-        page.add_redact_annot(target, fill=False)
+        target_rect = pymupdf.Rect(rect.x0 + 0.2, middle - band, rect.x1 - 0.2, middle + band)
+        page.add_redact_annot(target_rect, fill=False)
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
                               graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                               text=pymupdf.PDF_REDACT_TEXT_REMOVE)
-        if not new_text:
+        if not stripped:
             return result
 
-        size = run.size
-        width = font.text_length(new_text, fontsize=size)
-        limit = page.rect.x1 - 10
-        if run.origin[0] + width > limit and width > 0:
-            size *= (limit - run.origin[0]) / width
-            width = font.text_length(new_text, fontsize=size)
-            result.shrunk = True
-        if run.next_x is not None and run.origin[0] + width > run.next_x:
-            result.may_overlap = True
-
-        # Um nome derivado do caminho volta a apontar para a fonte subset antiga
-        # depois de salvar. Cada edição precisa de seu próprio recurso.
-        fontname = "EPDF" + uuid.uuid4().hex
-        if "fontname" in source:
-            # Também isola Base14 de recursos preexistentes com outro encoding.
-            page.insert_font(fontname=fontname, fontbuffer=font.buffer)
-        else:
-            page.insert_font(fontname=fontname, **source)
-        before = len(page.get_texttrace())
-        # Palavra por palavra: em fontes TrueType, o espaço escrito vira U+00A0 e
-        # atrapalha a busca no PDF. Sem ele, a leitura do PDF deduz o espaço normal.
-        x = run.origin[0]
-        for piece in re.findall(r"\s+|\S+", new_text):
-            if not piece.isspace():
-                page.insert_text((x, run.origin[1]), piece, fontname=fontname, fontsize=size,
-                                 color=pymupdf.sRGB_to_pdf(color))
-            x += font.text_length(piece, fontsize=size)
-        chars = [ch for span in page.get_texttrace()[before:] for ch in span["chars"]
-                 if not chr(ch[0]).isspace()]
-        expected = [ch for ch in new_text if not ch.isspace()]
-        if ([ch[0] for ch in chars] != [ord(ch) for ch in expected]
-                or any(ch[1] != font.has_glyph(ord(expected_ch))
-                       for ch, expected_ch in zip(chars, expected))):
-            raise ValueError("A fonte do PDF não representou o texto corretamente. A correção foi cancelada.")
+        _draw_paragraph(page, area, placed, font, source, color,
+                        obstacles=extra_obstacles, check_clip_exact=False)
         page.get_pixmap(alpha=False)
     return result
 
 
-def _draw_paragraph(page, paragraph, placed, font, source, color):
+def _draw_paragraph(page, paragraph, placed, font, source, color, obstacles=(), check_clip_exact=True):
     name = "EPDF" + uuid.uuid4().hex
     page.insert_font(fontname=name, **({"fontbuffer": font.buffer} if "fontname" in source else source))
     before = len(page.get_texttrace())
+    first = paragraph.runs[0]
     for word, x, y in placed:
-        page.insert_text((x, y), word, fontname=name, fontsize=paragraph.runs[0].size,
+        page.insert_text((x, y), word, fontname=name, fontsize=first.size,
                          color=pymupdf.sRGB_to_pdf(color))
     traces = page.get_texttrace()[before:]
     actual = [ch for span in traces for ch in span["chars"] if not chr(ch[0]).isspace()]
     expected = [ch for word, _, _ in placed for ch in word if not ch.isspace()]
     if ([ch[0] for ch in actual] != [ord(ch) for ch in expected]
             or any(ch[1] != font.has_glyph(ord(wanted)) for ch, wanted in zip(actual, expected))):
-        raise ValueError("A fonte não representou o parágrafo corretamente. A alteração foi cancelada.")
+        raise ValueError("A fonte não representou o texto corretamente. A alteração foi cancelada.")
+    min_left = min(paragraph.left, paragraph.left + paragraph.indent)
+    min_top = max(0.0, min(paragraph.bbox[1], first.origin[1] - first.size * 1.25) - 1.0)
+    tight = pymupdf.Rect()
     for trace in traces:
         for ch in trace["chars"]:
             x, y = ch[2]
-            if (x < min(paragraph.left, paragraph.left + paragraph.indent) - .1
-                    or ch[3][2] > paragraph.right + .5 or ch[3][3] > paragraph.bottom + .1
-                    or ch[3][1] < paragraph.bbox[1] - .5
-                    or y < paragraph.runs[0].origin[1] - .1):
-                raise ValueError("A fonte ultrapassou a área segura do parágrafo.")
+            cbox = pymupdf.Rect(ch[3])
+            tight |= cbox
+            if (x < min_left - .2
+                    or cbox.x1 > paragraph.right + .6 or cbox.y1 > paragraph.bottom + .5
+                    or cbox.y0 < min_top
+                    or y < first.origin[1] - .2):
+                raise ValueError("O texto ultrapassou a área segura disponível.")
+            if obstacles and y > first.origin[1] + first.size * .5:
+                if any(cbox.intersects(obs) for obs in obstacles):
+                    raise ValueError("O texto invadiria outro elemento da página. A alteração foi cancelada.")
     # Confere também a extração e aciona o rasterizador antes do commit.
-    box = pymupdf.Rect(min(paragraph.left, paragraph.left + paragraph.indent) - 1,
-                       min(r.bbox[1] for r in paragraph.runs) - paragraph.runs[0].size,
-                       paragraph.right + 1, paragraph.bottom)
-    extracted = page.get_text(clip=box)
-    if "".join(extracted.split()) != "".join(expected):
-        raise ValueError("O texto extraído divergiu da correção. O parágrafo foi preservado.")
-    page.get_pixmap(clip=box, alpha=False)
+    if check_clip_exact:
+        box = pymupdf.Rect(max(0.0, min_left - 1),
+                           max(0.0, min_top),
+                           min(page.rect.width, paragraph.right + 1),
+                           min(page.rect.height, paragraph.bottom + 1))
+        extracted = page.get_text(clip=box)
+        if "".join(extracted.split()) != "".join(expected):
+            raise ValueError("O texto extraído divergiu da correção. O documento foi preservado.")
+        page.get_pixmap(clip=box, alpha=False)
+    elif not tight.is_empty:
+        extracted = page.get_text(clip=tight)
+        if "".join(expected) not in "".join(extracted.split()):
+            raise ValueError("O texto extraído divergiu da correção. O documento foi preservado.")
 
 
 def replace_paragraph(doc, page, paragraph, new_text, color=None):
-    """Recompõe apenas prosa detectada; a sessão fornece a transação externa."""
+    """Recompõe apenas prosa detectada ou seleção explícita; a sessão fornece a transação externa."""
     with _Unrotated(page):
-        confirmed, _ = paragraph_at(page, paragraph.runs[0])
+        if paragraph.manual:
+            confirmed, _ = build_paragraph_from_runs(page, paragraph.runs)
+        else:
+            confirmed, _ = paragraph_at(page, paragraph.runs[0])
         if confirmed != paragraph:
             raise ValueError("A seleção do parágrafo mudou. Selecione novamente.")
         if any(a.type[0] == pymupdf.PDF_ANNOT_REDACT for a in (page.annots() or [])):

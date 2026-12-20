@@ -266,6 +266,169 @@ class ParagraphTests(unittest.TestCase):
                 candidate, reason = core.paragraph_at(page, run)
                 self.assertIsNone(candidate)
                 self.assertIn("trecho", reason)
+                if kind == "mixed":
+                    self.assertIn("estilos mistos", reason)
+
+    def _open_lines_pdf(self, lines, name="linhas.pdf", fontname="helv", fontsize=12,
+                        start_y=150, pitch=16, x=72, extra=None):
+        path = os.path.join(self.tmp.name, name)
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            for i, item in enumerate(lines):
+                if isinstance(item, tuple):
+                    lx, ly, text = item[0], item[1], item[2]
+                    lfont = item[3] if len(item) > 3 else fontname
+                    lsize = item[4] if len(item) > 4 else fontsize
+                else:
+                    lx, ly, text, lfont, lsize = x, start_y + i * pitch, item, fontname, fontsize
+                page.insert_text((lx, ly), text, fontname=lfont, fontsize=lsize)
+            if extra:
+                extra(page)
+            doc.save(path)
+        return core.PdfDocument(path)
+
+    def test_detect_two_line_block(self):
+        pdf = self._open_lines_pdf([
+            "Este bloco possui duas linhas contínuas de texto",
+            "que devem ser reconhecidas em conjunto no editor.",
+        ], name="duas_linhas.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            paragraph, reason = core.paragraph_at(pdf.page(0), runs[0])
+            self.assertIsNotNone(paragraph, reason)
+            self.assertEqual(len(paragraph.runs), 2)
+        finally:
+            pdf.close()
+
+    def test_detect_three_short_lines_and_click_each_line(self):
+        pdf = self._open_lines_pdf([
+            "Linha um curta",
+            "Linha dois curta",
+            "Linha tres curta",
+        ], name="tres_curtas.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            self.assertEqual(len(runs), 3)
+            first, reason = core.paragraph_at(pdf.page(0), runs[0])
+            middle, _ = core.paragraph_at(pdf.page(0), runs[1])
+            last, _ = core.paragraph_at(pdf.page(0), runs[2])
+            self.assertIsNotNone(first, reason)
+            self.assertEqual(len(first.runs), 3)
+            self.assertEqual(first, middle)
+            self.assertEqual(first, last)
+        finally:
+            pdf.close()
+
+    def test_detect_uniform_bold_three_line_block(self):
+        pdf = self._open_lines_pdf([
+            "Aviso importante em negrito uniforme",
+            "distribuído em exatamente três linhas",
+            "para conferência do reconhecimento.",
+        ], name="negrito.pdf", fontname="hebo")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            paragraph, reason = core.paragraph_at(pdf.page(0), runs[1])
+            self.assertIsNotNone(paragraph, reason)
+            self.assertEqual(len(paragraph.runs), 3)
+            pdf.replace_paragraph(0, paragraph, "Aviso atualizado em negrito mantendo o bloco completo.")
+            self.assertIn("Aviso atualizado em negrito", pdf.page(0).get_text())
+        finally:
+            pdf.close()
+
+    def test_detect_block_near_top_and_bottom(self):
+        for label, start_y in (("topo", 28), ("rodape", 770)):
+            with self.subTest(position=label):
+                pdf = self._open_lines_pdf([
+                    "Primeira linha próxima da borda",
+                    "Segunda linha do mesmo bloco",
+                    "Terceira linha final do bloco",
+                ], name=f"borda_{label}.pdf", start_y=start_y)
+                try:
+                    runs = core.text_runs(pdf.page(0))
+                    paragraph, reason = core.paragraph_at(pdf.page(0), runs[0])
+                    self.assertIsNotNone(paragraph, reason)
+                    self.assertEqual(len(paragraph.runs), 3)
+                finally:
+                    pdf.close()
+
+    def test_detect_block_with_small_spacing_and_alignment_variations(self):
+        pdf = self._open_lines_pdf([
+            (72.0, 150.0, "Primeira linha com leve variação"),
+            (73.5, 166.0, "Segunda linha deslocada um ponto"),
+            (71.2, 183.5, "Terceira linha com espaçamento próximo"),
+        ], name="variacoes.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            paragraph, reason = core.paragraph_at(pdf.page(0), runs[0])
+            self.assertIsNotNone(paragraph, reason)
+            self.assertEqual(len(paragraph.runs), 3)
+        finally:
+            pdf.close()
+
+    def test_independent_fields_and_separated_lines_are_not_grouped(self):
+        pdf = self._open_lines_pdf([
+            (72, 120, "Nome: Maria Silva"),
+            (72, 136, "CPF: 123.456.789-00"),
+            (72, 152, "Cidade: Campinas"),
+            (72, 240, "Bloco solto acima"),
+            (72, 290, "Outro texto distante abaixo"),
+        ], name="independentes.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            for run in runs:
+                paragraph, _ = core.paragraph_at(pdf.page(0), run)
+                self.assertIsNone(paragraph)
+        finally:
+            pdf.close()
+
+    def test_tables_and_columns_are_not_grouped(self):
+        pdf = self._open_lines_pdf([
+            (72, 150, "Coluna esquerda linha um"),
+            (320, 150, "Coluna direita linha um"),
+            (72, 166, "Coluna esquerda linha dois"),
+            (320, 166, "Coluna direita linha dois"),
+            (72, 182, "Coluna esquerda linha tres"),
+            (320, 182, "Coluna direita linha tres"),
+        ], name="colunas.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            paragraph, reason = core.paragraph_at(pdf.page(0), runs[0])
+            self.assertIsNone(paragraph)
+            self.assertIn("trecho", reason)
+        finally:
+            pdf.close()
+
+    def test_explicit_line_selection_builds_and_replaces_block(self):
+        # Duas linhas separadas por espaço maior não agrupam automaticamente,
+        # mas podem ser editadas em conjunto via seleção explícita.
+        pdf = self._open_lines_pdf([
+            (72, 150, "Primeira linha escolhida manualmente"),
+            (72, 190, "Segunda linha escolhida manualmente"),
+        ], name="manual.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            auto, _ = core.paragraph_at(pdf.page(0), runs[0])
+            self.assertIsNone(auto)
+            manual, reason = core.build_paragraph_from_runs(pdf.page(0), runs)
+            self.assertIsNotNone(manual, reason)
+            self.assertTrue(manual.manual)
+            pdf.replace_paragraph(0, manual, "Conteúdo unificado após seleção explícita das linhas.")
+            self.assertIn("Conteúdo unificado", pdf.page(0).get_text())
+        finally:
+            pdf.close()
+
+    def test_explicit_line_selection_rejects_mixed_styles(self):
+        pdf = self._open_lines_pdf([
+            (72, 150, "Linha em fonte normal", "helv", 12),
+            (72, 166, "Linha em fonte negrito", "hebo", 12),
+        ], name="manual_misto.pdf")
+        try:
+            runs = core.text_runs(pdf.page(0))
+            manual, reason = core.build_paragraph_from_runs(pdf.page(0), runs)
+            self.assertIsNone(manual)
+            self.assertIn("estilos mistos", reason)
+        finally:
+            pdf.close()
 
 
 if __name__ == "__main__":

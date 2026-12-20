@@ -37,8 +37,8 @@ O projeto utiliza as seguintes tecnologias, com links para suas páginas e docum
   - Juntar múltiplos PDFs em um único documento.
   - Remover, girar ou reordenar páginas, inclusive arrastando as miniaturas na barra lateral.
 - **Correção de texto:**
-  - **Edição localizada:** clique em um trecho do PDF, digite a correção ou troque a cor; o texto antigo é removido de verdade (não apenas coberto).
-  - **Recomposição de parágrafos:** ao reconhecer prosa com pelo menos três linhas, estilo uniforme e alinhamento confiável, permite editar o parágrafo completo ou apenas o trecho clicado, redistribuindo palavras entre linhas e mantendo margens, recuo, tamanho da fonte e espaçamento vertical.
+  - **Edição localizada com quebra automática:** clique em um trecho do PDF, digite ou cole textos maiores (inclusive com quebras manuais) ou troque a cor; o texto antigo é removido de verdade e o novo conteúdo quebra automaticamente em múltiplas linhas preservando o tamanho original da fonte, desde que haja espaço seguro sem invadir outros elementos.
+  - **Recomposição de blocos e parágrafos:** ao reconhecer blocos homogêneos com duas ou mais linhas (incluindo blocos curtos, negrito uniforme e regiões próximas ao topo ou rodapé), estilo uniforme e alinhamento confiável, permite editar o bloco completo ou apenas o trecho clicado, redistribuindo palavras entre linhas. Quando o agrupamento automático não for confiável, oferece seleção explícita de linhas.
   - **Preservação de fontes:** tenta reutilizar a fonte original quando compatível ou utiliza uma alternativa visualmente próxima, exibindo aviso quando há substituição.
 - **Assinaturas:**
   - Desenhar assinatura com o mouse ou escolher uma imagem (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`), posicionar e ajustar o tamanho.
@@ -57,8 +57,9 @@ O projeto utiliza as seguintes tecnologias, com links para suas páginas e docum
 | `Delete` | Remover páginas selecionadas |
 | `Page Up` / `Page Down` | Trocar de página |
 | `Ctrl` + roda do mouse | Zoom |
-| `Enter` *(no diálogo de parágrafo)* | Inserir quebra de linha obrigatória |
-| `Ctrl+Enter` *(no diálogo de parágrafo)* | Aplicar correção |
+| `Enter` *(no diálogo de correção de texto)* | Inserir quebra de linha manual |
+| `Ctrl+Enter` *(no diálogo de correção de texto)* | Aplicar correção |
+| `Esc` *(no diálogo ou na seleção de linhas)* | Cancelar |
 
 ---
 
@@ -87,8 +88,8 @@ Se preferir consultar as novidades e versões anteriores, siga os passos abaixo.
 7. Abra o PDF salvo em um leitor externo (como navegador, Adobe Reader ou outro visualizador) para conferir o resultado final.
 
 ### Limitações importantes
-- **Parágrafos:** a detecção é conservadora. Estilos mistos, títulos, assinaturas, margens da página, colunas paralelas, tabelas, gráficos sobrepostos, hifenização no fim da linha ou alinhamento incerto mantêm a edição localizada, com aviso. Parágrafos que passam a ter menos de três linhas também podem exigir edição localizada na próxima correção.
-- **Espaço disponível:** a recomposição usa apenas o espaço livre antes do próximo elemento. Se o texto ou uma palavra não couber, a alteração é recusada, preservando o documento e o histórico de desfazer; outros elementos não são movidos e a fonte não é reduzida. Para redistribuir todas as linhas de um parágrafo antes editado parcialmente, prefira reabrir o PDF original.
+- **Blocos e parágrafos:** a detecção é conservadora para preservar o documento. Estilos mistos, campos independentes (`Rótulo: valor`), colunas paralelas, tabelas, gráficos sobrepostos, hifenização no fim da linha ou alinhamento incerto mantêm a edição localizada, com explicação. Quando desejar unir linhas que não foram agrupadas automaticamente, utilize **Selecionar linhas...** no modal.
+- **Espaço disponível:** tanto a recomposição de blocos quanto a edição localizada com quebra automática utilizam apenas o espaço livre antes do próximo elemento (textos, imagens, gráficos, tabelas ou anotações). Se o texto ou uma palavra não couber, a alteração é recusada preservando o documento, o histórico de desfazer e o texto digitado para ajuste; outros elementos não são movidos e a fonte não é reduzida automaticamente.
 - **Fontes:** quando a fonte original não puder ser reutilizada com segurança, é usada uma alternativa compatível, com aviso.
 - **PDFs digitalizados:** documentos escaneados são imagens; seu texto não pode ser corrigido.
 - **Remoção de assinatura:** aceita imagens que ocupem menos de 60% da página. Imagens maiores são tratadas como digitalização e não podem ser removidas; assinaturas que já fazem parte de uma imagem digitalizada também não saem separadamente.
@@ -262,7 +263,7 @@ editor-pdf/
 - **Erro ao instalar dependências / pacotes de IA pesados:** instale sempre `requirements.txt` primeiro e depois `pip install --no-deps pymupdf==2.0`, exatamente como faz o `gerar_exe.bat`.
 - **Executável não gerado em `dist\EditorPDF.exe`:** verifique se o Python 3.12 está acessível via `py -3.12`, se há conexão com a internet para baixar os pacotes na primeira execução e se não há instância antiga do `EditorPDF.exe` aberta bloqueando a gravação.
 - **Fonte alterada após correção:** quando a fonte original do PDF não pode ser reutilizada com segurança, o programa utiliza uma alternativa compatível e exibe um aviso.
-- **Parágrafo não reconhecido (apenas edição localizada):** ocorre quando há estilos mistos, menos de três linhas, hifenização, colunas, tabelas ou alinhamento incerto. Nesses casos, edite trecho a trecho ou reabra o PDF original se o parágrafo já tiver sido editado parcialmente antes.
+- **Parágrafo não reconhecido (apenas edição localizada):** ocorre quando há estilos mistos, campos independentes, hifenização, colunas, tabelas ou alinhamento incerto. Nesses casos, você pode usar a edição localizada (que já suporta quebra automática de linhas) ou clicar em **Selecionar linhas...** para escolher manualmente as linhas desejadas.
 
 ---
 
