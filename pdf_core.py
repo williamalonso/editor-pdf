@@ -5,7 +5,9 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 import uuid
+from collections import Counter
 from statistics import median
 from dataclasses import dataclass
 
@@ -23,6 +25,7 @@ pymupdf.TOOLS.mupdf_display_warnings(False)
 MAX_UNDO = 15
 # Imagens maiores que esta fração da página são tratadas como digitalização, não como assinatura.
 MAX_REMOVABLE_IMAGE_SHARE = 0.6
+MAX_BORDER_THICKNESS = 4.0
 FONTS_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 
 # Família normalizada -> arquivos (normal, negrito, itálico, negrito itálico).
@@ -407,27 +410,88 @@ def build_paragraph_from_runs(page, selected_runs):
                          manual=True, bottom_reason=bottom_reason), ""
 
 
+def _split_clusters(text):
+    """Divide uma string em clusters gráficos básicos sem separar marcas combinantes ou ZWJ."""
+    clusters = []
+    join_next = False
+    for ch in text:
+        code = ord(ch)
+        is_combining = (
+            unicodedata.category(ch) in ("Mn", "Mc", "Me")
+            or 0xFE00 <= code <= 0xFE0F
+            or 0xE0100 <= code <= 0xE01EF
+        )
+        if clusters and (join_next or is_combining or ch == "\u200d"):
+            clusters[-1] += ch
+            join_next = ch == "\u200d"
+        else:
+            clusters.append(ch)
+            join_next = False
+    return clusters
+
+
+def _fit_cluster_prefix(clusters, start, font, fontsize, limit, prefix=""):
+    """Retorna o maior índice final > start cujo prefixo cabe em limit, ou start se nenhum couber."""
+    end = start
+    current = prefix
+    while end < len(clusters):
+        candidate = current + clusters[end]
+        if font.text_length(candidate, fontsize=fontsize) > limit + .01:
+            break
+        current = candidate
+        end += 1
+    return end
+
+
 def _wrap_text_rows(paragraph, text, font):
-    """Divide o texto em linhas respeitando quebras manuais e largura disponível."""
+    """Divide o texto em linhas respeitando quebras manuais, palavras e quebra segura de sequências longas."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     if any(ch.isspace() and ch not in " \n\u00a0" for ch in normalized):
         raise ValueError("Use espaços e quebras de linha; tabulações não podem ser recompostas com segurança.")
     first = paragraph.runs[0]
+    full_limit = paragraph.right - paragraph.left
     rows = []
     for segment in normalized.strip().split("\n") if normalized.strip() else []:
         pending = []
         for word in re.findall(r"[^ \n]+ *", segment.strip()):
-            limit = paragraph.right - paragraph.left - (paragraph.indent if not rows else 0)
-            if limit <= 0:
+            token = word.rstrip(" ")
+            trailing = word[len(token):]
+            limit = full_limit - (paragraph.indent if not rows else 0)
+            if limit <= 0 or full_limit <= 0:
                 raise ValueError("Não há largura livre suficiente para recompor o texto neste ponto.")
-            trial = "".join(pending) + word.rstrip(" ")
-            if pending and font.text_length(trial, fontsize=first.size) > limit + .01:
+            trial = "".join(pending) + token
+            if font.text_length(trial, fontsize=first.size) <= limit + .01:
+                pending.append(word)
+                continue
+            if pending and font.text_length(token, fontsize=first.size) <= full_limit + .01:
                 rows.append(("".join(pending).rstrip(" "), False))
+                pending = [word]
+                continue
+            # Sequência sem espaços maior que a largura disponível: quebra entre clusters sem hífens.
+            clusters = _split_clusters(token)
+            pos = 0
+            if pending:
+                prefix = "".join(pending)
+                next_pos = _fit_cluster_prefix(clusters, 0, font, first.size, limit, prefix=prefix)
+                if next_pos > 0:
+                    rows.append((prefix + "".join(clusters[:next_pos]), False))
+                    pos = next_pos
+                else:
+                    rows.append((prefix.rstrip(" "), False))
                 pending = []
-                limit = paragraph.right - paragraph.left
-            if font.text_length(word.rstrip(" "), fontsize=first.size) > limit + .01:
-                raise ValueError("Uma palavra não cabe na largura disponível. O texto original foi preservado.")
-            pending.append(word)
+            while pos < len(clusters):
+                cur_limit = full_limit - (paragraph.indent if not rows else 0)
+                if cur_limit <= 0:
+                    raise ValueError("Não há largura livre suficiente para recompor o texto neste ponto.")
+                next_pos = _fit_cluster_prefix(clusters, pos, font, first.size, cur_limit)
+                if next_pos == pos:
+                    raise ValueError("O texto não cabe na largura disponível. O texto original foi preservado.")
+                chunk = "".join(clusters[pos:next_pos])
+                pos = next_pos
+                if pos < len(clusters):
+                    rows.append((chunk, False))
+                else:
+                    pending = [chunk + trailing]
         rows.append(("".join(pending).rstrip(" "), True))
     return rows
 
@@ -664,6 +728,127 @@ def _resolve_font(doc, page, run, text):
     raise ValueError("Nenhuma fonte segura consegue representar todos os caracteres deste texto.")
 
 
+def _merge_border_segments(segments, horizontal):
+    """Une segmentos colineares ou contíguos (incluindo junções e bordas compartilhadas)."""
+    if not segments:
+        return []
+    key_axis = (lambda r: (round((r.y0 + r.y1) / 2, 1), r.x0)) if horizontal else (lambda r: (round((r.x0 + r.x1) / 2, 1), r.y0))
+    ordered = sorted(segments, key=key_axis)
+    groups = []
+    for seg in ordered:
+        center = (seg.y0 + seg.y1) / 2 if horizontal else (seg.x0 + seg.x1) / 2
+        placed = False
+        for group in groups:
+            g_center = group[0]
+            if abs(center - g_center) <= 1.5:
+                group[1].append(seg)
+                placed = True
+                break
+        if not placed:
+            groups.append([center, [seg]])
+    merged = []
+    for _, group in groups:
+        group.sort(key=(lambda r: r.x0) if horizontal else (lambda r: r.y0))
+        cur = pymupdf.Rect(group[0])
+        for seg in group[1:]:
+            gap = (seg.x0 - cur.x1) if horizontal else (seg.y0 - cur.y1)
+            combined_thick = (max(cur.y1, seg.y1) - min(cur.y0, seg.y0)) if horizontal else (max(cur.x1, seg.x1) - min(cur.x0, seg.x0))
+            if gap <= 2.5 and combined_thick <= MAX_BORDER_THICKNESS + 2.0:
+                cur |= seg
+            else:
+                if (cur.width if horizontal else cur.height) >= 2.0:
+                    merged.append(cur)
+                cur = pymupdf.Rect(seg)
+        if (cur.width if horizontal else cur.height) >= 2.0:
+            merged.append(cur)
+    return merged
+
+
+def _extract_drawing_geometry(page, run_center):
+    """Extrai bordas horizontais/verticais (traços e faixas finas preenchidas) separando fundos."""
+    h_raw, v_raw, obstacles = [], [], []
+    for drawing in page.get_drawings():
+        has_stroke = drawing.get("color") is not None and (
+            drawing.get("stroke_opacity") is None or drawing.get("stroke_opacity") > 0
+        )
+        has_fill = drawing.get("fill") is not None and (
+            drawing.get("fill_opacity") is None or drawing.get("fill_opacity") > 0
+        )
+        if not has_stroke and not has_fill:
+            continue
+        raw_rect = pymupdf.Rect(drawing["rect"]).normalize()
+        if raw_rect.is_infinite or raw_rect.x1 < raw_rect.x0 or raw_rect.y1 < raw_rect.y0:
+            continue
+        if raw_rect.x0 == raw_rect.x1 and raw_rect.y0 == raw_rect.y1 and not has_stroke:
+            continue
+        stroke_width = (drawing.get("width") or 0.0) if has_stroke else 0.0
+        half_stroke = stroke_width / 2.0
+        items = drawing.get("items") or ()
+        had_rect_item = False
+        for item in items:
+            kind = item[0]
+            if kind == "l":
+                if not has_stroke:
+                    continue
+                p1, p2 = item[1], item[2]
+                dx, dy = abs(p2.x - p1.x), abs(p2.y - p1.y)
+                if dy <= 0.5 and dx > 0.2:
+                    h_raw.append(pymupdf.Rect(
+                        min(p1.x, p2.x) - half_stroke, min(p1.y, p2.y) - half_stroke,
+                        max(p1.x, p2.x) + half_stroke, max(p1.y, p2.y) + half_stroke,
+                    ))
+                elif dx <= 0.5 and dy > 0.2:
+                    v_raw.append(pymupdf.Rect(
+                        min(p1.x, p2.x) - half_stroke, min(p1.y, p2.y) - half_stroke,
+                        max(p1.x, p2.x) + half_stroke, max(p1.y, p2.y) + half_stroke,
+                    ))
+                elif dx > 0.2 or dy > 0.2:
+                    obstacles.append(pymupdf.Rect(p1, p2).normalize() + (-half_stroke, -half_stroke, half_stroke, half_stroke))
+            elif kind in ("re", "qu"):
+                had_rect_item = True
+                r = pymupdf.Rect(item[1]).normalize() if kind == "re" else item[1].rect.normalize()
+                if r.is_infinite:
+                    continue
+                if has_stroke:
+                    h_raw.append(pymupdf.Rect(r.x0 - half_stroke, r.y0 - half_stroke, r.x1 + half_stroke, r.y0 + half_stroke))
+                    h_raw.append(pymupdf.Rect(r.x0 - half_stroke, r.y1 - half_stroke, r.x1 + half_stroke, r.y1 + half_stroke))
+                    v_raw.append(pymupdf.Rect(r.x0 - half_stroke, r.y0 - half_stroke, r.x0 + half_stroke, r.y1 + half_stroke))
+                    v_raw.append(pymupdf.Rect(r.x1 - half_stroke, r.y0 - half_stroke, r.x1 + half_stroke, r.y1 + half_stroke))
+                elif has_fill:
+                    if r.width <= MAX_BORDER_THICKNESS and r.height > r.width and r.height > 0.2:
+                        v_raw.append(r)
+                    elif r.height <= MAX_BORDER_THICKNESS and r.width > r.height and r.width > 0.2:
+                        h_raw.append(r)
+                    elif r.width <= MAX_BORDER_THICKNESS and r.height <= MAX_BORDER_THICKNESS:
+                        h_raw.append(r)
+                        v_raw.append(r)
+                    elif not r.contains(run_center):
+                        obstacles.append(r)
+            elif kind == "c":
+                pts = item[1:]
+                cbox = pymupdf.Rect(
+                    min(p.x for p in pts), min(p.y for p in pts),
+                    max(p.x for p in pts), max(p.y for p in pts),
+                )
+                if has_stroke:
+                    obstacles.append(cbox + (-half_stroke, -half_stroke, half_stroke, half_stroke))
+                elif has_fill and not raw_rect.contains(run_center):
+                    obstacles.append(cbox)
+        if has_fill and not has_stroke and not had_rect_item:
+            if raw_rect.width <= MAX_BORDER_THICKNESS and raw_rect.height > raw_rect.width and raw_rect.height > 0.2:
+                v_raw.append(raw_rect)
+            elif raw_rect.height <= MAX_BORDER_THICKNESS and raw_rect.width > raw_rect.height and raw_rect.width > 0.2:
+                h_raw.append(raw_rect)
+            elif raw_rect.width <= MAX_BORDER_THICKNESS and raw_rect.height <= MAX_BORDER_THICKNESS:
+                h_raw.append(raw_rect)
+                v_raw.append(raw_rect)
+            elif not raw_rect.contains(run_center):
+                obstacles.append(raw_rect)
+    h_borders = _merge_border_segments(h_raw, horizontal=True)
+    v_borders = _merge_border_segments(v_raw, horizontal=False)
+    return h_borders, v_borders, obstacles
+
+
 def _local_area(page, run):
     """Calcula área segura horizontal e vertical para edição localizada com quebra automática."""
     runs = text_runs(page)
@@ -677,12 +862,39 @@ def _local_area(page, run):
     right = max(page.rect.x1 - default_margin, min(page.rect.x1 - 10.0, run_rect.x1))
     bottom = page.rect.height - 10.0
     obstacles = []
+    below_candidates = []
+
+    h_borders, v_borders, drawing_obstacles = _extract_drawing_geometry(page, run_center)
+    border_pad_x = max(2.0, size * .25)
+    border_pad_y = max(2.0, size * .2)
+
+    right_border = None
+    for vb in v_borders:
+        expanded_vb = vb + (-0.5, -0.5, 0.5, 0.5)
+        obstacles.append(expanded_vb)
+        if vb.y0 < run_rect.y1 + 2.0 and vb.y1 > run_rect.y0 - 2.0 and vb.x0 >= run_rect.x1 - 1.5:
+            candidate = vb.x0 - border_pad_x
+            if right_border is None or candidate < right_border:
+                right_border = candidate
+    if right_border is not None:
+        right = min(page.rect.x1 - 6.0, right_border)
+
+    for hb in h_borders:
+        expanded_hb = hb + (-0.5, -0.5, 0.5, 0.5)
+        obstacles.append(expanded_hb)
+        below_candidates.append((hb, False))
+
+    for dob in drawing_obstacles:
+        expanded = dob + (-1, -1, 1, 1)
+        obstacles.append(expanded)
+        below_candidates.append((expanded, False))
+        if expanded.y0 < run_rect.y1 and expanded.y1 > run_rect.y0 and expanded.x0 >= run_rect.x1 - 1.0:
+            right = min(right, expanded.x0 - 2.0)
 
     if run.next_x is not None and run.next_x > left:
         gap = 2.0 if run.next_x - run_rect.x1 > 2.5 else 0.0
         right = min(right, run.next_x - gap)
 
-    below_candidates = []
     for other in outside_runs:
         orect = pymupdf.Rect(other.bbox)
         same_line = _same_visual_line(run, other)
@@ -693,29 +905,19 @@ def _local_area(page, run):
             gap = 2.0 if orect.x0 - run_rect.x1 > 2.5 else 0.0
             right = min(right, orect.x0 - gap)
 
+    page_area = max(page.rect.get_area(), 1.0)
+    run_area = max(run_rect.get_area(), 1.0)
     for info in page.get_image_info():
         irect = pymupdf.Rect(info["bbox"])
+        inter = run_rect & irect
+        if not inter.is_empty and (inter.get_area() / run_area) >= 0.3 and irect.get_area() < page_area * MAX_REMOVABLE_IMAGE_SHARE:
+            raise ValueError("Este trecho está sobreposto a uma imagem e não pode ser corrigido com segurança.")
         if irect.contains(run_center):
             continue
         obstacles.append(irect)
         below_candidates.append((irect, False))
         if irect.y0 < run_rect.y1 and irect.y1 > run_rect.y0 and irect.x0 >= run_rect.x1 - 1.0:
             right = min(right, irect.x0 - max(2.0, size * .2))
-
-    for drawing in page.get_drawings():
-        raw_rect = pymupdf.Rect(drawing["rect"]).normalize()
-        drect = _drawing_rect(drawing)
-        if drect is None:
-            continue
-        if not raw_rect.is_empty and raw_rect.contains(run_center):
-            right = min(right, raw_rect.x1 - 2.0)
-            bottom = min(bottom, raw_rect.y1 - 2.0)
-            continue
-        expanded = drect if raw_rect.is_empty else drect + (-1, -1, 1, 1)
-        obstacles.append(expanded)
-        below_candidates.append((expanded, False))
-        if expanded.y0 < run_rect.y1 and expanded.y1 > run_rect.y0 and expanded.x0 >= run_rect.x1 - 1.0:
-            right = min(right, expanded.x0 - 2.0)
 
     for annot in (page.annots() or []):
         arect = pymupdf.Rect(annot.rect)
@@ -728,9 +930,10 @@ def _local_area(page, run):
 
     page_bottom = page.rect.height - 10.0
     for obs, is_text in below_candidates:
-        y_threshold = (run_rect.y0 + size * .4) if is_text else (run_rect.y1 - 1.0)
+        y_threshold = (run_rect.y0 + size * .4) if is_text else (run_rect.y1 - 1.5)
         if obs.x0 < right and obs.x1 > left and obs.y0 >= y_threshold:
-            bottom = min(bottom, obs.y0 - max(1.5, size * .15))
+            pad = max(1.5, size * .15) if is_text else border_pad_y
+            bottom = min(bottom, obs.y0 - pad)
     bottom_reason = "element" if bottom < page_bottom - .01 else "page"
 
     spacings = [
@@ -791,11 +994,22 @@ def replace_run(doc, page, run, new_text, color=None):
     return result
 
 
+def _word_key(word):
+    return (word[4], round(word[0], 2), round(word[1], 2), round(word[2], 2), round(word[3], 2))
+
+
 def _draw_paragraph(page, paragraph, placed, font, source, color, obstacles=(), check_clip_exact=True):
     name = "EPDF" + uuid.uuid4().hex
     page.insert_font(fontname=name, **({"fontbuffer": font.buffer} if "fontname" in source else source))
-    before = len(page.get_texttrace())
     first = paragraph.runs[0]
+    min_left = min(paragraph.left, paragraph.left + paragraph.indent)
+    min_top = max(0.0, min(paragraph.bbox[1], first.origin[1] - first.size * 1.25) - 1.0)
+    box = pymupdf.Rect(max(0.0, min_left - 1),
+                       max(0.0, min_top),
+                       min(page.rect.width, paragraph.right + 1),
+                       min(page.rect.height, paragraph.bottom + 1))
+    before_words = page.get_text("words", clip=box)
+    before = len(page.get_texttrace())
     for word, x, y in placed:
         page.insert_text((x, y), word, fontname=name, fontsize=first.size,
                          color=pymupdf.sRGB_to_pdf(color))
@@ -805,14 +1019,10 @@ def _draw_paragraph(page, paragraph, placed, font, source, color, obstacles=(), 
     if ([ch[0] for ch in actual] != [ord(ch) for ch in expected]
             or any(ch[1] != font.has_glyph(ord(wanted)) for ch, wanted in zip(actual, expected))):
         raise ValueError("A fonte não representou o texto corretamente. A alteração foi cancelada.")
-    min_left = min(paragraph.left, paragraph.left + paragraph.indent)
-    min_top = max(0.0, min(paragraph.bbox[1], first.origin[1] - first.size * 1.25) - 1.0)
-    tight = pymupdf.Rect()
     for trace in traces:
         for ch in trace["chars"]:
             x, y = ch[2]
             cbox = pymupdf.Rect(ch[3])
-            tight |= cbox
             if (x < min_left - .2
                     or cbox.x1 > paragraph.right + .6 or cbox.y1 > paragraph.bottom + .5
                     or cbox.y0 < min_top
@@ -821,20 +1031,25 @@ def _draw_paragraph(page, paragraph, placed, font, source, color, obstacles=(), 
             if obstacles and y > first.origin[1] + first.size * .5:
                 if any(cbox.intersects(obs) for obs in obstacles):
                     raise ValueError("O texto invadiria outro elemento da página. A alteração foi cancelada.")
-    # Confere também a extração e aciona o rasterizador antes do commit.
+    # Confere a extração exata somente das palavras recém-inseridas (isolando vizinhos pré-existentes)
+    # e aciona o rasterizador antes do commit.
+    after_words = page.get_text("words", clip=box)
+    remaining_before = Counter(_word_key(w) for w in before_words)
+    added_words = []
+    for word in after_words:
+        key = _word_key(word)
+        if remaining_before[key] > 0:
+            remaining_before[key] -= 1
+        else:
+            added_words.append(word)
+    if any(remaining_before.values()):
+        raise ValueError("A inserção alterou texto vizinho na página. O documento foi preservado.")
+    extracted_tokens = [tok for word in added_words for tok in word[4].split()]
+    expected_tokens = [tok for word, _, _ in placed for tok in word.split()]
+    if extracted_tokens != expected_tokens:
+        raise ValueError("O texto extraído divergiu da correção. O documento foi preservado.")
     if check_clip_exact:
-        box = pymupdf.Rect(max(0.0, min_left - 1),
-                           max(0.0, min_top),
-                           min(page.rect.width, paragraph.right + 1),
-                           min(page.rect.height, paragraph.bottom + 1))
-        extracted = page.get_text(clip=box)
-        if "".join(extracted.split()) != "".join(expected):
-            raise ValueError("O texto extraído divergiu da correção. O documento foi preservado.")
         page.get_pixmap(clip=box, alpha=False)
-    elif not tight.is_empty:
-        extracted = page.get_text(clip=tight)
-        if "".join(expected) not in "".join(extracted.split()):
-            raise ValueError("O texto extraído divergiu da correção. O documento foi preservado.")
 
 
 def replace_paragraph(doc, page, paragraph, new_text, color=None):

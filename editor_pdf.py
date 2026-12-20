@@ -947,8 +947,6 @@ class App:
                 notes = []
                 if result.similar_font:
                     notes.append("foi usada a fonte mais parecida disponível")
-                if result.shrunk:
-                    notes.append("a letra foi reduzida para caber na página")
                 if result.may_overlap:
                     notes.append("o texto pode ter encostado no trecho seguinte")
                 message = "Texto corrigido"

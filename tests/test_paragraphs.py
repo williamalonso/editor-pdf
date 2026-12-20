@@ -187,7 +187,7 @@ class ParagraphTests(unittest.TestCase):
         original = self.pdf.doc
         pixels = self.pdf.page(0).get_pixmap().samples
         history = list(self.pdf._undo)
-        for value in (p.text * 15, "X" * 200):
+        for value in (p.text * 15, "X" * 1000):
             with self.assertRaisesRegex(ValueError, "não cabe"):
                 self.pdf.replace_paragraph(0, p, value)
         with mock.patch.object(core, "_resolve_font", side_effect=ValueError("fonte inválida")):
